@@ -17,7 +17,9 @@ typedef CartAddCallback = Future<Map<String, dynamic>> Function(
 ///
 /// Requests come from other devices, so every input is validated, and a
 /// repeated request id (a client retrying) returns the first answer instead
-/// of running twice.
+/// of running twice. Requests run one at a time, in arrival order, so
+/// several scanners can't interleave a check and a write (e.g. two phones
+/// creating the same barcode at once).
 class PosApiHandler {
   PosApiHandler({
     required this.stationId,
@@ -39,6 +41,9 @@ class PosApiHandler {
   final LinkedHashMap<String, Future<Map<String, dynamic>>> _recent =
       LinkedHashMap();
 
+  /// Completes when the previous request has finished.
+  Future<void> _queue = Future.value();
+
   bool get checkoutOpen => cartAdd != null;
 
   Map<String, dynamic> get stationInfo => {
@@ -58,7 +63,9 @@ class PosApiHandler {
     final previous = _recent[id];
     if (previous != null) return previous;
 
-    final response = _run(id, request);
+    // _run never throws, so the queue can't get stuck on an error.
+    final response = _queue.then((_) => _run(id, request));
+    _queue = response;
     _recent[id] = response;
     while (_recent.length > _rememberedRequests) {
       _recent.remove(_recent.keys.first);

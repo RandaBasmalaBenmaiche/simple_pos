@@ -167,6 +167,20 @@ void main() {
     expect(calls, [('111', 2), ('missing', 1)]);
   });
 
+  test('simultaneous requests run one at a time (no duplicate products)', () async {
+    final payload = {'code': '999', 'name': 'Twin', 'price': 10};
+    // Two phones create the same barcode at the same moment.
+    final results = await Future.wait([
+      send(PosApiRequests.createProduct, payload),
+      send(PosApiRequests.createProduct, payload),
+    ]);
+    expect(results.where((r) => r['ok'] == true), hasLength(1));
+    expect(results.where((r) => r['error_code'] == PosApiErrors.alreadyExists), hasLength(1));
+
+    final all = await DBfactory.stockStore.find(db);
+    expect(all.where((r) => r.value['productCodeBar'] == '999'), hasLength(1));
+  });
+
   test('a repeated request id is answered without running again', () async {
     var runs = 0;
     handler.cartAdd = (code, quantity) async {

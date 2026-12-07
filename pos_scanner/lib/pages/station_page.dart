@@ -82,6 +82,7 @@ class _StationPageState extends State<StationPage> {
         padding: const EdgeInsets.all(16),
         children: [
           SegmentedButton<int>(
+            showSelectedIcon: false,
             segments: const [
               ButtonSegment(value: 1, label: Text('المتجر 1'), icon: Icon(Icons.store)),
               ButtonSegment(value: 2, label: Text('المتجر 2'), icon: Icon(Icons.hardware)),

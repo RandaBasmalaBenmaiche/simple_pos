@@ -381,17 +381,10 @@ class _ScannerPageState extends State<ScannerPage> {
       runSpacing: 8,
       children: [
         SegmentedButton<ScanMode>(
+          // Text only: with icons, "المخزن" wrapped onto two lines on phones.
           segments: const [
-            ButtonSegment(
-              value: ScanMode.sale,
-              label: Text('البيع'),
-              icon: Icon(Icons.shopping_cart),
-            ),
-            ButtonSegment(
-              value: ScanMode.stock,
-              label: Text('المخزن'),
-              icon: Icon(Icons.inventory_2),
-            ),
+            ButtonSegment(value: ScanMode.sale, label: Text('البيع', maxLines: 1)),
+            ButtonSegment(value: ScanMode.stock, label: Text('المخزن', maxLines: 1)),
           ],
           selected: {_mode},
           onSelectionChanged: (s) => setState(() => _mode = s.single),
