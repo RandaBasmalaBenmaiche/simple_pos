@@ -7,6 +7,8 @@ import 'package:csv/csv.dart';
 import 'package:flutter/foundation.dart';
 import 'package:simple_pos/components/myAppBar.dart';
 import 'package:simple_pos/components/addProductDialog.dart';
+import 'package:simple_pos/components/barcode_print.dart';
+import 'package:simple_pos/components/product_selection_bar.dart';
 import 'package:simple_pos/components/sellButton.dart';
 import 'package:simple_pos/components/stockTable.dart';
 import 'package:simple_pos/components/updateProductDialog.dart';
@@ -15,8 +17,7 @@ import 'package:simple_pos/services/cubits/notification_cubit.dart';
 import 'package:simple_pos/services/local_database/model/tablestock.dart';
 import 'package:simple_pos/services/platform/download_text.dart';
 import 'package:simple_pos/services/platform/file_text.dart';
-import 'package:simple_pos/services/supabase/web_realtime_service.dart';
-import 'package:simple_pos/services/supabase/web_runtime.dart';
+import 'package:simple_pos/services/sync/sync_service.dart';
 import 'package:simple_pos/services/utils/sort_utils.dart';
 import 'package:simple_pos/styles/my_colors.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -41,6 +42,36 @@ class _POSPageState extends State<POSPageStock> with RouteAware {
   SortMode _sortMode = SortMode.latin;
   SortOrder _sortOrder = SortOrder.ascending;
 
+  /// Products checked for barcode printing / bulk enable-disable.
+  final Set<int> _selectedIds = {};
+
+  void _toggleSelected(int id) {
+    setState(() {
+      if (!_selectedIds.remove(id)) _selectedIds.add(id);
+    });
+  }
+
+  /// Checks or unchecks every product currently listed (after search).
+  void _toggleAllListed(bool select) {
+    setState(() {
+      for (final item in items) {
+        final id = item['id'] as int;
+        select ? _selectedIds.add(id) : _selectedIds.remove(id);
+      }
+    });
+  }
+
+  Future<void> _setActive(Set<int> ids, bool active) async {
+    final changed = await _stockTable.setActiveForMany(ids, active);
+    if (!mounted) return;
+    if (ids.length > 1) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(active ? 'تم تفعيل $changed منتج' : 'تم تعطيل $changed منتج'),
+      ));
+    }
+    await _loadItems(_currentStoreId);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -48,13 +79,11 @@ class _POSPageState extends State<POSPageStock> with RouteAware {
     _currentStoreId = BlocProvider.of<StoreCubit>(context, listen: false).state;
     _loadItems(_currentStoreId);
     searchController.addListener(_onSearchChanged);
-    if (useSupabaseWeb) {
-      _realtimeSub = WebRealtimeService.instance.changes.listen((tables) {
-        if (tables.contains('stock') && mounted) {
-          _loadItems(_currentStoreId);
-        }
-      });
-    }
+    _realtimeSub = SyncService.instance.changes.listen((tables) {
+      if (tables.contains('stock') && mounted) {
+        _loadItems(_currentStoreId);
+      }
+    });
   }
 
   @override
@@ -94,6 +123,8 @@ class _POSPageState extends State<POSPageStock> with RouteAware {
       setState(() {
         allItems = loadedItems;
         items = sortProducts(allItems, _sortMode, order: _sortOrder);
+        // Forget checks on products that no longer exist in this store.
+        _selectedIds.retainAll(allItems.map((item) => item['id'] as int));
       });
       context.read<NotificationCubit>().refreshNotifications(store);
     }
@@ -151,25 +182,31 @@ class _POSPageState extends State<POSPageStock> with RouteAware {
       if (csvString == null) return;
       List<List<dynamic>> csvTable = const CsvToListConverter().convert(csvString);
 
-      int added = 0;
-      int updated = 0;
-      for (var i = 1; i < csvTable.length; i++) {
-        var row = csvTable[i];
-        final result = await _stockTable.upsertRecord({
-          'store_id': store,
-          'productName': row[0].toString(),
-          'productPrice': row[1]?.toString().isNotEmpty == true ? row[1].toString() : null,
-          'productBuyingPrice': row[2]?.toString().isNotEmpty == true ? row[2].toString() : null,
-          'productCodeBar': row[3]?.toString().isNotEmpty == true ? row[3].toString() : null,
-          'productQuantity': row[4]?.toString().isNotEmpty == true ? row[4].toString() : null,
-        });
-        if (result.id < 0) continue;
-        if (result.created) {
-          added += 1;
-        } else {
-          updated += 1;
-        }
+      // Column i of a row, or null when it's missing or empty (short rows
+      // used to throw a RangeError and abort the whole import).
+      String? cell(List<dynamic> row, int i) {
+        if (i >= row.length) return null;
+        final value = row[i]?.toString() ?? '';
+        return value.isEmpty ? null : value;
       }
+
+      final rows = <Map<String, dynamic>>[
+        for (var i = 1; i < csvTable.length; i++)
+          if (csvTable[i].isNotEmpty)
+            {
+              'productName': cell(csvTable[i], 0) ?? '',
+              'productPrice': cell(csvTable[i], 1),
+              'productBuyingPrice': cell(csvTable[i], 2),
+              'productCodeBar': cell(csvTable[i], 3),
+              'productQuantity': cell(csvTable[i], 4),
+            },
+      ];
+
+      // One pass over the store's products and one transaction for the
+      // whole file (it used to be two full scans and a sync per row).
+      final imported = await _stockTable.importRecords(store, rows);
+      final added = imported.created;
+      final updated = imported.updated;
 
       await _loadItems(store);
       if (!mounted) return;
@@ -352,9 +389,22 @@ class _POSPageState extends State<POSPageStock> with RouteAware {
               ),
             ),
             const SizedBox(height: 20),
+            ProductSelectionBar(
+              count: _selectedIds.length,
+              onClear: () => setState(_selectedIds.clear),
+              onPrintBarcodes: () => printBarcodesFor(
+                context,
+                allItems.where((item) => _selectedIds.contains(item['id'] as int)),
+              ),
+              onSetActive: (active) => _setActive(_selectedIds.toSet(), active),
+            ),
             Expanded(
               child: POSStockItemsTable(
                 items: items,
+                selectedIds: _selectedIds,
+                onToggleSelected: _toggleSelected,
+                onToggleAll: _toggleAllListed,
+                onActiveChanged: (id, active) => _setActive({id}, active),
                 sellItems: () {
                   Navigator.push(
                     context,

@@ -15,8 +15,7 @@ import 'package:simple_pos/services/cubits/storeCubit.dart';
 import 'package:simple_pos/services/local_database/model/tablecustomers.dart';
 import 'package:simple_pos/services/platform/download_text.dart';
 import 'package:simple_pos/services/platform/file_text.dart';
-import 'package:simple_pos/services/supabase/web_realtime_service.dart';
-import 'package:simple_pos/services/supabase/web_runtime.dart';
+import 'package:simple_pos/services/sync/sync_service.dart';
 import 'package:simple_pos/services/transactions/customer_account_service.dart';
 import 'package:simple_pos/styles/my_colors.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -42,15 +41,13 @@ class _POSPageCustomersState extends State<POSPageCustomers> {
     final currentStoreId = BlocProvider.of<StoreCubit>(context, listen: false).state;
     _loadCustomers(currentStoreId);
     searchController.addListener(_onSearchChanged);
-    if (useSupabaseWeb) {
-      _realtimeSub = WebRealtimeService.instance.changes.listen((tables) {
-        if ((tables.contains('customers') || tables.contains('debt_payments')) &&
-            mounted) {
-          final store = BlocProvider.of<StoreCubit>(context, listen: false).state;
-          _loadCustomers(store);
-        }
-      });
-    }
+    _realtimeSub = SyncService.instance.changes.listen((tables) {
+      if ((tables.contains('customers') || tables.contains('debt_payments')) &&
+          mounted) {
+        final store = BlocProvider.of<StoreCubit>(context, listen: false).state;
+        _loadCustomers(store);
+      }
+    });
   }
 
   @override
@@ -151,7 +148,10 @@ Future<void> importCustomersFromCSV(int storeId) async {
         const CsvToListConverter().convert(csvString, eol: '\n');
 
     if (rows.isNotEmpty) {
+      final customersTable = DCustomersTable();
       // أول صف فيه عناوين الأعمدة (Name, Phone, Debt)
+      // Each insert only queues the row; the sync runs once after the loop
+      // (scheduleSync is debounced), not once per customer as before.
       for (int i = 1; i < rows.length; i++) {
         final row = rows[i];
         if (row.length >= 3) {
@@ -160,7 +160,7 @@ Future<void> importCustomersFromCSV(int storeId) async {
           final debt = double.tryParse(row[2].toString()) ?? 0.0;
 
           if (name.isNotEmpty) {
-            await DCustomersTable().insertCustomer(
+            await customersTable.insertCustomer(
               storeId: storeId,
               name: name,
               phone: phone,

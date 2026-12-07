@@ -6,6 +6,7 @@ import 'package:simple_pos/services/cubits/storeCubit.dart';
 import 'package:simple_pos/services/cubits/notification_cubit.dart';
 import 'package:simple_pos/styles/my_colors.dart';
 import 'package:intl/intl.dart';
+import 'package:simple_pos/services/utils/log.dart';
 
 class CustomPOSAppBar extends StatefulWidget implements PreferredSizeWidget {
   final bool showReturnButton;
@@ -86,7 +87,7 @@ class _CustomPOSAppBarState extends State<CustomPOSAppBar> {
                 builder: (context, state) {
                   final notifications = state.notifications;
                   final unseenCount = notifications.where((n) => !n.isSeen).length;
-                  print('myAppBar: Building notification badge. Unseen count: $unseenCount');
+                  logDebug('myAppBar: Building notification badge. Unseen count: $unseenCount');
                   return PopupMenuButton<POSNotification>(
                     icon: Stack(
                       alignment: Alignment.center,
@@ -121,7 +122,7 @@ class _CustomPOSAppBarState extends State<CustomPOSAppBar> {
                     ),
                     onSelected: (notification) {
                       if (notification == null) return;
-                      print('myAppBar: [DEBUG] Notification selected ID: ${notification.id}');
+                      logDebug('myAppBar: [DEBUG] Notification selected ID: ${notification.id}');
                       context.read<NotificationCubit>().markAsSeen(notification.id);
                       setState(() {});
                     },
@@ -161,7 +162,7 @@ class _CustomPOSAppBarState extends State<CustomPOSAppBar> {
                           value: n,
                           child: InkWell(
                             onTap: () {
-                              print('myAppBar: Item InkWell tapped for ID: ${n.id}');
+                              logDebug('myAppBar: Item InkWell tapped for ID: ${n.id}');
                               context.read<NotificationCubit>().markAsSeen(n.id);
                             },
                             child: SizedBox(

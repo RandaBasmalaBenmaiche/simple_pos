@@ -31,6 +31,19 @@ jobs:
           --dart-define=GEMINI_API_KEY=${{ secrets.GEMINI_API_KEY }}
         working-directory: simple_pos
 
+      # The phone barcode scanner, served next to the POS at /simple_pos/scanner/
+      # (HTTPS, which phone cameras require). It needs no Gemini key.
+      - run: flutter pub get
+        working-directory: pos_scanner
+
+      - run: |
+          flutter build web --release --base-href "/simple_pos/scanner/"           --dart-define=SUPABASE_URL=${{ secrets.SUPABASE_URL }}           --dart-define=SUPABASE_ANON_KEY=${{ secrets.SUPABASE_ANON_KEY }}           --dart-define=SUPABASE_AUTH_EMAIL=${{ secrets.SUPABASE_AUTH_EMAIL }}
+        working-directory: pos_scanner
+
+      - run: |
+          rm -rf simple_pos/build/web/scanner
+          cp -r pos_scanner/build/web simple_pos/build/web/scanner
+
       - uses: peaceiris/actions-gh-pages@v3
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}

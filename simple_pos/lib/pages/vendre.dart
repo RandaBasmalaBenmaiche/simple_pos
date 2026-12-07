@@ -13,13 +13,15 @@ import 'package:simple_pos/components/paying.dart';
 import 'package:simple_pos/components/sellButton.dart';
 import 'package:simple_pos/components/sellTable.dart';
 import 'package:simple_pos/components/addCustomerDialog.dart';
+import 'package:simple_pos/components/phone_scanner_dialog.dart';
 import 'package:simple_pos/services/local_database/model/tablecustomers.dart';
 import 'package:simple_pos/services/cubits/storeCubit.dart';
 import 'package:simple_pos/services/cubits/notification_cubit.dart';
 import 'package:simple_pos/services/formatters/display_formatters.dart';
 import 'package:simple_pos/services/local_database/model/tablestock.dart';
-import 'package:simple_pos/services/supabase/web_realtime_service.dart';
-import 'package:simple_pos/services/supabase/web_runtime.dart';
+import 'package:simple_pos/services/pos_api/pos_api_protocol.dart';
+import 'package:simple_pos/services/pos_api/pos_api_server.dart';
+import 'package:simple_pos/services/sync/sync_service.dart';
 import 'package:simple_pos/services/transactions/local_sale_service.dart';
 import 'package:simple_pos/styles/my_colors.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -94,79 +96,80 @@ class _POSPageState extends State<POSPage> {
       return;
     }
 
-    // Null-safe values
+    if (!mounted) return;
+    try {
+      _addProductToCart(product, quantity, byName: isName);
+      setState(_clearInputs);
+    } on PosApiException catch (e) {
+      if (!mounted) return;
+      _showError(e.message);
+    }
+  }
+
+  void _showError(String message) {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text("خطأ"),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text("حسناً"),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Adds [quantity] of [product] to the cart (merging with its line if it
+  /// is already there). Shared by the keyboard/button path and the phone
+  /// scanner. Returns the cart line; throws [PosApiException] when there
+  /// isn't enough stock.
+  Map<String, dynamic> _addProductToCart(
+    Map<String, dynamic> product,
+    int quantity, {
+    required bool byName,
+  }) {
     final codeBar = product['productCodeBar']?.toString() ?? '';
     final name = product['productName']?.toString() ?? 'بدون اسم';
     final price = double.tryParse(product['productPrice']?.toString() ?? '') ?? 0.0;
     final buyingPrice = double.tryParse(product['productBuyingPrice']?.toString() ?? '0') ?? 0.0;
     final availableStock = int.tryParse(product['productQuantity']?.toString() ?? '0') ?? 0;
 
-    // Check if requested quantity exceeds available stock
     if (quantity > availableStock) {
-      if (!mounted) return;
-      showDialog(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text("خطأ"),
-          content: Text("الكمية المطلوبة ($quantity) تفوق الكمية المتوفرة ($availableStock)"),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text("حسناً"),
-            ),
-          ],
-        ),
+      throw PosApiException(
+        PosApiErrors.insufficientStock,
+        "الكمية المطلوبة ($quantity) تفوق الكمية المتوفرة ($availableStock)",
       );
-      return;
     }
 
-    codeController.text = codeBar;
-    nameController.text = name;
-
-    // Check if already in invoice
-    var existIndex = items.indexWhere((p) =>
-      isName
-        ? p['productName'] == name
-        : p['productCodeBar'] == codeBar
+    final existIndex = items.indexWhere(
+      (p) => byName ? p['productName'] == name : p['productCodeBar'] == codeBar,
     );
 
     if (existIndex != -1) {
       final currentQty = int.tryParse(items[existIndex]['productQuantity']?.toString() ?? '0') ?? 0;
       final newQty = currentQty + quantity;
-      // Check if combined quantity exceeds stock
       if (newQty > availableStock) {
-        if (!mounted) return;
-        showDialog(
-          context: context,
-          builder: (context) => AlertDialog(
-            title: const Text("خطأ"),
-            content: Text("الكمية في السلة تفوق الكمية المتوفرة ($availableStock)"),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(context).pop(),
-                child: const Text("حسناً"),
-              ),
-            ],
-          ),
+        throw PosApiException(
+          PosApiErrors.insufficientStock,
+          "الكمية في السلة تفوق الكمية المتوفرة ($availableStock)",
         );
-        return;
       }
-      // Create a new list with a new Map for the updated item to trigger Flutter's diffing
+      // A new Map for the updated line so Flutter's diffing sees the change.
       final updatedItem = Map<String, dynamic>.from(items[existIndex]);
       updatedItem['productQuantity'] = newQty.toString();
       updatedItem['total'] = (newQty * price).toStringAsFixed(2);
-
       setState(() {
         items[existIndex] = updatedItem;
-        _clearInputs();
         _updateTotal();
       });
-      return;
+      return updatedItem;
     }
 
-    // Add new item
-    double itemTotal = price * quantity;
-    Map<String, dynamic> item = {
+    final itemTotal = price * quantity;
+    final item = <String, dynamic>{
       "productCodeBar": codeBar,
       "productName": name,
       "productPrice": price.toStringAsFixed(2),
@@ -174,12 +177,45 @@ class _POSPageState extends State<POSPage> {
       "productQuantity": quantity.toString(),
       "total": itemTotal.toStringAsFixed(2),
     };
-    if (!mounted) return;
     setState(() {
       items.add(item);
       total += itemTotal;
-      _clearInputs();
     });
+    return item;
+  }
+
+  /// A barcode scanned on the phone app (POS API `cart_add`).
+  Future<Map<String, dynamic>> _remoteCartAdd(String code, int quantity) async {
+    if (!mounted) {
+      throw const PosApiException(PosApiErrors.checkoutClosed, 'صفحة البيع مغلقة');
+    }
+    final store = BlocProvider.of<StoreCubit>(context, listen: false).state;
+    var product = await DStockTable().getProductByCode(code, store);
+    if (product == null) {
+      // Maybe created on the phone a moment ago and not pulled yet.
+      await SyncService.instance
+          .flush()
+          .timeout(const Duration(seconds: 5), onTimeout: () {});
+      product = await DStockTable().getProductByCode(code, store);
+    }
+    if (product == null) {
+      throw const PosApiException(PosApiErrors.notFound, 'المنتج غير موجود في قاعدة البيانات');
+    }
+    if (!mounted) {
+      throw const PosApiException(PosApiErrors.checkoutClosed, 'صفحة البيع مغلقة');
+    }
+
+    final line = _addProductToCart(product, quantity, byName: false);
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      duration: const Duration(seconds: 2),
+      content: Text("📱 تمت إضافة ${line['productName']} × $quantity"),
+    ));
+    return {
+      'name': line['productName'],
+      'price': double.tryParse(line['productPrice']?.toString() ?? '') ?? 0,
+      'cart_quantity': int.tryParse(line['productQuantity']?.toString() ?? '') ?? quantity,
+      'cart_total': total,
+    };
   }
 
   void _clearInputs() {
@@ -277,13 +313,13 @@ class _POSPageState extends State<POSPage> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       FocusScope.of(context).requestFocus(codeFocusNode);
     });
-    if (useSupabaseWeb) {
-      _realtimeSub = WebRealtimeService.instance.changes.listen((tables) {
-        if ((tables.contains('stock') || tables.contains('customers')) && mounted) {
-          _loadItems();
-        }
-      });
-    }
+    _realtimeSub = SyncService.instance.changes.listen((tables) {
+      if ((tables.contains('stock') || tables.contains('customers')) && mounted) {
+        _loadItems();
+      }
+    });
+    // Barcodes scanned on the phone app land in this cart while it's open.
+    PosApiServer.instance.setCheckout(_remoteCartAdd);
   }
 
   @override
@@ -313,6 +349,7 @@ class _POSPageState extends State<POSPage> {
     quantityFocusNode.dispose();
     keyboardFocusNode.dispose();
     _realtimeSub?.cancel();
+    PosApiServer.instance.releaseCheckout(_remoteCartAdd);
     super.dispose();
   }
 
@@ -365,6 +402,7 @@ class _POSPageState extends State<POSPage> {
           padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 20),
           child: Column(
             children: [
+              const _PhoneScannerIndicator(),
               Row(
                 children: [
                   Padding(
@@ -594,6 +632,42 @@ class _POSPageState extends State<POSPage> {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// "Phone scanner connected" chip, shown while a scanner app is connected
+/// to this store's POS API.
+class _PhoneScannerIndicator extends StatelessWidget {
+  const _PhoneScannerIndicator();
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<int>(
+      valueListenable: PosApiServer.instance.connectedScanners,
+      builder: (context, scanners, _) {
+        final connected = scanners > 0;
+        return Align(
+          alignment: Alignment.centerRight,
+          child: ActionChip(
+            tooltip: "ربط هاتف كماسح للباركود",
+            onPressed: () => showPhoneScannerDialog(context),
+            avatar: Icon(
+              Icons.phone_android,
+              color: connected ? Colors.green : Colors.grey,
+              size: 18,
+            ),
+            label: Text(
+              !connected
+                  ? "ماسح الهاتف"
+                  : scanners == 1
+                      ? "ماسح الهاتف متصل"
+                      : "$scanners ماسحات متصلة",
+            ),
+            backgroundColor: connected ? Colors.green.shade50 : null,
+          ),
+        );
+      },
     );
   }
 }

@@ -54,6 +54,9 @@ void main() {
   setUpAll(() async {
     tempDir = Directory.systemTemp.createTempSync('simple_pos_test_');
     registerPathProviderHandler();
+    // path_provider's Windows/macOS implementations don't go through the
+    // method channel above, so point Hive at the temp dir directly.
+    HiveDatabase.useDirectoryForTesting(tempDir.path);
   });
 
   setUp(() async {

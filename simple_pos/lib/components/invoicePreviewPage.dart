@@ -1,7 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
-import 'package:pdf/pdf.dart';
-import 'package:printing/printing.dart';
 import 'package:simple_pos/components/myAppBar.dart';
 import 'package:simple_pos/components/scrollArrowButtons.dart';
 import 'package:simple_pos/components/voided_chip.dart';
@@ -9,7 +7,7 @@ import 'package:simple_pos/services/formatters/display_formatters.dart';
 import 'package:simple_pos/services/local_database/model/tableinvoice.dart';
 import 'package:simple_pos/styles/my_colors.dart';
 
-import 'package:simple_pos/pages/history.dart' show generateInvoicePdf;
+import 'package:simple_pos/services/pdf/pdf_documents.dart' deferred as pdf_documents;
 
 class InvoicePreviewPage extends StatefulWidget {
   const InvoicePreviewPage({
@@ -91,7 +89,7 @@ class _InvoicePreviewPageState extends State<InvoicePreviewPage> {
   }
 
   Widget _buildHeader(BuildContext context) {
-    final parsedDate = DateTime.tryParse(invoice?['date']?.toString() ?? '');
+    final parsedDate = DateTime.tryParse(invoice?['date']?.toString() ?? '')?.toLocal();
     final formattedDate = parsedDate == null
         ? (invoice?['date']?.toString() ?? '')
         : DateFormat('yyyy-MM-dd HH:mm').format(parsedDate);
@@ -175,10 +173,8 @@ class _InvoicePreviewPageState extends State<InvoicePreviewPage> {
           onPressed: () async {
             final currentInvoice = invoice;
             if (currentInvoice == null) return;
-            final pdf = await generateInvoicePdf(currentInvoice, items);
-            await Printing.layoutPdf(
-              onLayout: (PdfPageFormat format) async => pdf.save(),
-            );
+            await pdf_documents.loadLibrary();
+            await pdf_documents.printInvoice(currentInvoice, items);
           },
           icon: const Icon(Icons.picture_as_pdf),
           label: const Text('حفظ PDF'),

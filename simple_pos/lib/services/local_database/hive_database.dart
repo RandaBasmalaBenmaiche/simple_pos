@@ -13,6 +13,14 @@ class HiveDatabase {
   Future<void> _transactionQueue = Future<void>.value();
   static Future<void>? _initFuture;
 
+  /// Tests: store boxes in [path] instead of asking path_provider (whose
+  /// desktop implementations can't be mocked through a method channel).
+  @visibleForTesting
+  static void useDirectoryForTesting(String path) {
+    Hive.init(path);
+    _initFuture = Future<void>.value();
+  }
+
   static Future<HiveDatabase> open(String name) async {
     _initFuture ??= Hive.initFlutter();
     await _initFuture;
@@ -75,13 +83,20 @@ class SortOrder {
   final bool ascending;
 }
 
+/// Filters run against the raw stored map (before it is deep-copied), so
+/// they must only read from [value], never keep or mutate it.
 abstract class Filter {
   const Filter();
 
-  bool matches(Map<String, dynamic> value);
+  bool matches(Map<dynamic, dynamic> value);
 
   factory Filter.equals(String field, Object? expected) = _EqualsFilter;
   factory Filter.and(List<Filter> filters) = _AndFilter;
+
+  /// For matches [Filter.equals] can't express (case-insensitive names,
+  /// ids stored as either int or String, ...).
+  factory Filter.custom(bool Function(Map<dynamic, dynamic> value) test) =
+      _CustomFilter;
 }
 
 class _EqualsFilter extends Filter {
@@ -91,7 +106,16 @@ class _EqualsFilter extends Filter {
   final Object? expected;
 
   @override
-  bool matches(Map<String, dynamic> value) => value[field] == expected;
+  bool matches(Map<dynamic, dynamic> value) => value[field] == expected;
+}
+
+class _CustomFilter extends Filter {
+  const _CustomFilter(this.test);
+
+  final bool Function(Map<dynamic, dynamic> value) test;
+
+  @override
+  bool matches(Map<dynamic, dynamic> value) => test(value);
 }
 
 class _AndFilter extends Filter {
@@ -100,7 +124,7 @@ class _AndFilter extends Filter {
   final List<Filter> filters;
 
   @override
-  bool matches(Map<String, dynamic> value) {
+  bool matches(Map<dynamic, dynamic> value) {
     for (final filter in filters) {
       if (!filter.matches(value)) return false;
     }
@@ -152,20 +176,28 @@ class StoreRef<K, V> {
   }) async {
     final box = await client.openBox(name);
     final snapshots = <RecordSnapshot<K, V>>[];
+    final filter = finder?.filter;
+    final sortOrders = finder?.sortOrders;
+    final limit = finder?.limit;
+    // Without sorting, the first `limit` matches are the answer, so the scan
+    // can stop there. With sorting every match is needed.
+    final canStopEarly =
+        limit != null && (sortOrders == null || sortOrders.isEmpty);
 
     for (final key in box.keys) {
       final rawValue = box.get(key);
       if (rawValue == null) continue;
-      final normalizedValue = _normalizeValue(rawValue);
-      if (finder?.filter != null && !finder!.filter!.matches(normalizedValue)) {
+      // Test the raw value first: deep-copying every row just to discard
+      // most of them was the dominant cost of every query.
+      if (filter != null && (rawValue is! Map || !filter.matches(rawValue))) {
         continue;
       }
       snapshots.add(
-        RecordSnapshot<K, V>(key as K, normalizedValue as V),
+        RecordSnapshot<K, V>(key as K, _normalizeValue(rawValue) as V),
       );
+      if (canStopEarly && snapshots.length >= limit) break;
     }
 
-    final sortOrders = finder?.sortOrders;
     if (sortOrders != null && sortOrders.isNotEmpty) {
       snapshots.sort((a, b) {
         for (final order in sortOrders) {
@@ -180,12 +212,24 @@ class StoreRef<K, V> {
       });
     }
 
-    final limit = finder?.limit;
     if (limit != null && snapshots.length > limit) {
       return snapshots.take(limit).toList();
     }
 
     return snapshots;
+  }
+
+  /// Visits every stored row without copying it, for building lookup maps
+  /// in one pass. [visit] must only read from the map it is given.
+  Future<void> forEachRaw(
+    DatabaseClient client,
+    void Function(K key, Map<dynamic, dynamic> raw) visit,
+  ) async {
+    final box = await client.openBox(name);
+    for (final key in box.keys) {
+      final rawValue = box.get(key);
+      if (rawValue is Map) visit(key as K, rawValue);
+    }
   }
 
   Future<V?> getRecord(DatabaseClient client, K key) async {

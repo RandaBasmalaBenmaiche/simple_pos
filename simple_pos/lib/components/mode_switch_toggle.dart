@@ -17,7 +17,7 @@ class ModeToggle extends StatelessWidget {
           padding: const EdgeInsets.all(8.0),
           child: Row(
             children: [
-              Text("Offline", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.grey),),
+              const Text("Offline", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.grey),),
               Switch(
                 value: currentMode == AppMode.online,
                 onChanged: (value) {

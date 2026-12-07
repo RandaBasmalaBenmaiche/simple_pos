@@ -1,6 +1,7 @@
 import '../local_database/dbFactory.dart';
 import '../local_database/hive_database.dart';
 import '../sync/sync_service.dart';
+import '../local_database/model/tablestock.dart' show isProductActive;
 import '../notification_service.dart';
 
 class LocalSaleException implements Exception {
@@ -83,17 +84,21 @@ class LocalSaleService {
       final invoiceSyncId = invoice['sync_id']?.toString();
 
       // 1) Put the stock back.
-      final itemSnapshots = await DBfactory.invoiceItemsStore.find(txn);
+      final itemSnapshots = await DBfactory.invoiceItemsStore.find(
+        txn,
+        finder: Finder(
+          filter: Filter.custom(
+            (item) =>
+                int.tryParse(item['invoice_id']?.toString() ?? '') == invoiceId ||
+                (invoiceSyncId != null &&
+                    item['invoice_sync_id']?.toString() == invoiceSyncId),
+          ),
+        ),
+      );
       int restored = 0;
       int missing = 0;
       for (final snapshot in itemSnapshots) {
         final item = snapshot.value;
-        final belongs =
-            int.tryParse(item['invoice_id']?.toString() ?? '') == invoiceId ||
-                (invoiceSyncId != null &&
-                    item['invoice_sync_id']?.toString() == invoiceSyncId);
-        if (!belongs) continue;
-
         final qty = double.tryParse(item['quantity']?.toString() ?? '') ?? 0;
         if (qty <= 0) continue;
 
@@ -172,18 +177,31 @@ class LocalSaleService {
       );
     });
 
-    for (final product in restoredProducts) {
-      await NotificationService.instance.checkAndCreateNotification(
-        storeId: storeId,
-        productId: product['id'] as int,
-        currentQty:
-            double.tryParse(product['productQuantity']?.toString() ?? '0') ?? 0,
-        minStock: product['min_stock'] as int? ?? 0,
-      );
-    }
-
-    await SyncService.instance.flush();
+    await _checkStockLevels(storeId, restoredProducts);
+    SyncService.instance.scheduleSync();
     return result;
+  }
+
+  /// Low-stock notifications for the products a sale or void changed.
+  /// Must run after the transaction: creating a notification opens its own
+  /// transaction, and since transactions run one at a time, doing it inside
+  /// one waited on itself forever (sales froze when a product first dropped
+  /// to low stock).
+  static Future<void> _checkStockLevels(
+    int storeId,
+    List<Map<String, Object?>> products,
+  ) {
+    return NotificationService.instance.checkAndCreateNotifications([
+      for (final product in products)
+        (
+          storeId: storeId,
+          productId: product['id'] as int,
+          currentQty:
+              double.tryParse(product['productQuantity']?.toString() ?? '0') ?? 0,
+          minStock: product['min_stock'] as int? ?? 0,
+          active: isProductActive(product),
+        ),
+    ]);
   }
 
   static String _formatQuantity(double qty) =>
@@ -343,17 +361,6 @@ class LocalSaleService {
         );
       }
 
-      // Trigger notifications for all updated products
-      for (final updatedProduct in productUpdates) {
-        final productId = updatedProduct['id'] as int;
-        await NotificationService.instance.checkAndCreateNotification(
-          storeId: storeId,
-          productId: productId,
-          currentQty: double.tryParse(updatedProduct['productQuantity']?.toString() ?? '0') ?? 0,
-          minStock: updatedProduct['min_stock'] as int? ?? 0,
-        );
-      }
-
       for (final item in invoiceItems) {
         final invoiceItemId = await DBfactory.allocateId(txn, 'invoice_items');
         final invoiceItemRecord = DBfactory.withSyncMetadata({
@@ -373,17 +380,21 @@ class LocalSaleService {
         );
       }
 
-      return LocalSaleResult(
-        invoiceId: invoiceId,
-        invoiceSyncId: invoiceSyncId,
-        total: invoiceTotal,
-        totalProfit: invoiceProfit,
-        customerDebtAfterSale: customerDebtAfterSale,
+      return (
+        sale: LocalSaleResult(
+          invoiceId: invoiceId,
+          invoiceSyncId: invoiceSyncId,
+          total: invoiceTotal,
+          totalProfit: invoiceProfit,
+          customerDebtAfterSale: customerDebtAfterSale,
+        ),
+        productUpdates: productUpdates,
       );
     });
 
-    await SyncService.instance.flush();
-    return result;
+    await _checkStockLevels(storeId, result.productUpdates);
+    SyncService.instance.scheduleSync();
+    return result.sale;
   }
 
   Future<Map<String, Object?>?> _findProductForSale(
@@ -392,31 +403,30 @@ class LocalSaleService {
     Map<String, dynamic> item,
   ) async {
     final code = item['productCodeBar']?.toString();
-    final name = item['productName']?.toString()?.trim().toLowerCase();
-    final snapshots = await DBfactory.stockStore.find(
+    final name = item['productName']?.toString().trim().toLowerCase();
+    // First match in key order, as before; the filter runs on raw rows so
+    // non-matching products are no longer copied.
+    final matches = await DBfactory.stockStore.find(
       txn,
-      finder: Finder(filter: Filter.equals('store_id', storeId)),
+      finder: Finder(
+        filter: Filter.custom((record) {
+          if (record['store_id'] != storeId) return false;
+          final sameCode = code != null &&
+              code.isNotEmpty &&
+              record['productCodeBar']?.toString() == code;
+          if (sameCode) return true;
+          final recordName =
+              record['productName']?.toString().trim().toLowerCase() ?? '';
+          return name != null && name.isNotEmpty && recordName == name;
+        }),
+        limit: 1,
+      ),
     );
+    if (matches.isEmpty) return null;
 
-    for (final snapshot in snapshots) {
-      final record = Map<String, Object?>.from(snapshot.value);
-      final recordName =
-          record['productName']?.toString().trim().toLowerCase() ?? '';
-      final sameCode = code != null &&
-          code.isNotEmpty &&
-          record['productCodeBar']?.toString() == code;
-      final sameName = name != null &&
-          name.isNotEmpty &&
-          recordName == name;
-
-      if (sameCode || sameName) {
-        return {
-          ...record,
-          'id': snapshot.key,
-        };
-      }
-    }
-
-    return null;
+    return {
+      ...matches.first.value,
+      'id': matches.first.key,
+    };
   }
 }

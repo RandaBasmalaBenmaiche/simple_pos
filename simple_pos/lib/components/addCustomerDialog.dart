@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:simple_pos/components/dispose_with.dart';
 import 'package:flutter/services.dart';
 import 'package:simple_pos/styles/my_colors.dart';
 import 'package:simple_pos/services/local_database/model/tablecustomers.dart';
@@ -28,7 +29,8 @@ Future<void> showAddCustomerDialog(
   return showDialog(
     context: context,
     builder: (context) {
-      return Dialog(
+      // cleanup runs once the dialog has fully closed.
+      return DisposeWith(onDispose: cleanup, child: Dialog(
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(20),
         ),
@@ -130,7 +132,6 @@ Future<void> showAddCustomerDialog(
                                 ElevatedButton(
                                   onPressed: () {
                                     Navigator.pop(dialogContext);
-                                    cleanup();
                                   },
                                   child: const Text("حسناً"),
                                 ),
@@ -139,8 +140,6 @@ Future<void> showAddCustomerDialog(
                           ),
                         ),
                       );
-                    } else {
-                      cleanup();
                     }
                   } else {
                     onAdd(
@@ -149,7 +148,6 @@ Future<void> showAddCustomerDialog(
                       debtController.text,
                     );
                     Navigator.pop(context);
-                    cleanup();
                   }
                 },
               ),
@@ -241,7 +239,6 @@ Future<void> showAddCustomerDialog(
                                     ElevatedButton(
                                       onPressed: () {
                                         Navigator.pop(dialogContext);
-                                        cleanup();
                                       },
                                       child: const Text("حسناً"),
                                     ),
@@ -250,8 +247,6 @@ Future<void> showAddCustomerDialog(
                               ),
                             ),
                           );
-                        } else {
-                          cleanup();
                         }
                       } else {
                         onAdd(
@@ -260,7 +255,6 @@ Future<void> showAddCustomerDialog(
                           debtController.text,
                         );
                         Navigator.pop(context);
-                        cleanup();
                       }
                     },
                     child: const Text("إضافة", style: TextStyle(fontSize: 20, color: Colors.white)),
@@ -270,7 +264,7 @@ Future<void> showAddCustomerDialog(
             ],
           ),
         ),
-      );
+      ));
     },
   );
 }

@@ -1,3 +1,4 @@
+import '../../utils/log.dart';
 import '../dbFactory.dart';
 
 class DNotificationTable {
@@ -31,7 +32,7 @@ class DNotificationTable {
       });
       return id;
     } catch (e) {
-      print('Insert notification error: $e');
+      logDebug('Insert notification error: $e');
       return null;
     }
   }
@@ -48,7 +49,7 @@ class DNotificationTable {
           .toList()
         ..sort((a, b) => (b['id'] as int).compareTo(a['id'] as int));
     } catch (e) {
-      print('Get notifications error: $e');
+      logDebug('Get notifications error: $e');
       return [];
     }
   }
@@ -73,25 +74,31 @@ class DNotificationTable {
         return true;
       });
     } catch (e) {
-      print('Mark seen error: $e');
+      logDebug('Mark seen error: $e');
       return false;
     }
   }
 
-  Future<String?> getLastNotificationSeverity(int productId) async {
+  /// Severity of the most recent notification (highest id) of each product
+  /// in [productIds], read in one pass. Products without one are absent.
+  Future<Map<int, String?>> getLastSeverities(Set<int> productIds) async {
+    final result = <int, String?>{};
+    if (productIds.isEmpty) return result;
     try {
       final db = await DBfactory.getDatabase();
-      final snapshots = await DBfactory.notificationsStore.find(
-        db,
-        finder: Finder(filter: Filter.equals('product_id', productId)),
-      );
-      if (snapshots.isEmpty) return null;
-      // Last notification created (highest ID)
-      final last = snapshots.last.value;
-      return last['severity']?.toString();
+      final latestKey = <int, int>{};
+      await DBfactory.notificationsStore.forEachRaw(db, (key, raw) {
+        final productId = raw['product_id'];
+        if (productId is! int || !productIds.contains(productId)) return;
+        final previous = latestKey[productId];
+        if (previous == null || key > previous) {
+          latestKey[productId] = key;
+          result[productId] = raw['severity']?.toString();
+        }
+      });
     } catch (e) {
-      print('Get last severity error: $e');
-      return null;
+      logDebug('Get last severities error: $e');
     }
+    return result;
   }
 }

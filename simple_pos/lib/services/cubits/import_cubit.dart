@@ -4,6 +4,7 @@ import 'package:simple_pos/services/local_database/model/tablealiases.dart';
 import 'package:simple_pos/services/local_database/model/tablenotifications.dart';
 import 'package:simple_pos/services/cubits/notification_cubit.dart';
 import 'package:simple_pos/services/local_database/dbFactory.dart';
+import 'package:simple_pos/services/utils/log.dart';
 
 enum ImportStatus { idle, importing, success, failure }
 
@@ -47,6 +48,13 @@ class ImportCubit extends Cubit<ImportState> {
     bool overallSuccess = true;
 
     try {
+      // Read once, not once per imported item.
+      final storeRecord =
+          await DBfactory.storesStore.record(storeId).get(await DBfactory.getDatabase());
+      final storeSyncId = storeRecord?['sync_id']?.toString() ?? '';
+
+      // Each write below only queues its row; scheduleSync is debounced, so
+      // the whole import goes out in one sync instead of one per item.
       for (var item in matchingData) {
         final productId = item['matchedProductId'] as int?;
         final extractedName = (item['nameController'] as dynamic).text; // Handle different controller types if needed
@@ -55,12 +63,11 @@ class ImportCubit extends Cubit<ImportState> {
         if (productId != null) {
           final product = await stockTable.getProductById(productId);
           if (product != null) {
-            final currentQty = double.tryParse(product['productQuantity']?.toString() ?? '0') ?? 0;
-            final newQty = (currentQty + qty).toString();
-
-            await stockTable.updateProductById(
+            // Adds to the stored quantity inside the write transaction (a
+            // read-then-write here could lose a sale made meanwhile).
+            await stockTable.updateStockAndMinStock(
               id: productId,
-              newQuantity: newQty,
+              addAmount: qty,
             );
 
             final originalName = product['productName'] as String;
@@ -70,7 +77,7 @@ class ImportCubit extends Cubit<ImportState> {
                 productSyncId: product['sync_id']?.toString() ?? '',
                 aliasName: extractedName,
                 storeId: storeId,
-                storeSyncId: (await DBfactory.storesStore.record(storeId).get(await DBfactory.getDatabase()))?['sync_id']?.toString() ?? '',
+                storeSyncId: storeSyncId,
               );
             }
             successCount++;
@@ -108,7 +115,7 @@ class ImportCubit extends Cubit<ImportState> {
         emit(state.copyWith(status: ImportStatus.failure, errorMessage: 'Some products failed to import'));
       }
     } catch (e) {
-      print('Import error: $e');
+      logDebug('Import error: $e');
       emit(state.copyWith(status: ImportStatus.failure, errorMessage: e.toString()));
     }
   }

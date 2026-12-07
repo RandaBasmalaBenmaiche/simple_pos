@@ -5,18 +5,18 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../supabase/supabase_project_config.dart';
 import '../cubits/mode_cubit.dart';
+import 'package:simple_pos/services/utils/log.dart';
 
 class SimpleAuthService {
   SimpleAuthService._();
 
   static final SimpleAuthService instance = SimpleAuthService._();
 
-  static const String _username = String.fromEnvironment('SUPABASE_AUTH_USERNAME');
+  static final String _username =
+      const String.fromEnvironment('SUPABASE_AUTH_USERNAME').trim();
 
-  static const String _authEmail = String.fromEnvironment(
-    'SUPABASE_AUTH_EMAIL',
-    defaultValue: '',
-  );
+  static final String _authEmail =
+      const String.fromEnvironment('SUPABASE_AUTH_EMAIL').trim();
 
   final ValueNotifier<bool> isLoggedIn = ValueNotifier<bool>(false);
 
@@ -91,39 +91,39 @@ class SimpleAuthService {
     required String password,
     AppMode mode = AppMode.online,
   }) async {
-    print('Login attempt: username=$username, mode=$mode');
+    logDebug('Login attempt: mode=$mode');
     if (username.trim() != _username) {
-      print('Login failed: Username mismatch. Expected: $_username');
+      logDebug('Login failed: username mismatch');
       return false;
     }
 
     if (mode == AppMode.offline) {
       if (password == 'Kiosque123@') {
-        print('Login successful: Offline mode');
+        logDebug('Login successful: Offline mode');
         isLoggedIn.value = true;
         return true;
       }
-      print('Login failed: Incorrect offline password');
+      logDebug('Login failed: Incorrect offline password');
       return false;
     }
 
     if (!isConfigured) {
-      print('Login failed: Supabase not configured. URL: ${SupabaseProjectConfig.url}, Email: $_authEmail');
+      logDebug('Login failed: Supabase not configured');
       return false;
     }
 
     try {
-      print('Attempting Supabase login for: $_authEmail');
+      logDebug('Attempting Supabase login');
       await Supabase.instance.client.auth.signInWithPassword(
         email: _authEmail,
         password: password,
       );
       final session = Supabase.instance.client.auth.currentSession;
       final allowed = _isAllowedSession(session);
-      print('Supabase login result: ${allowed ? 'Success' : 'Session email mismatch'}');
+      logDebug('Supabase login result: ${allowed ? 'Success' : 'Session email mismatch'}');
       return allowed;
     } catch (e) {
-      print('Supabase login error: $e');
+      logDebug('Supabase login error: $e');
       return false;
     }
   }
@@ -168,7 +168,7 @@ class SimpleAuthService {
         await Supabase.instance.client.auth.signOut();
       }
     } catch (e) {
-      print('Logout error: $e');
+      logDebug('Logout error: $e');
     } finally {
       isLoggedIn.value = false;
     }

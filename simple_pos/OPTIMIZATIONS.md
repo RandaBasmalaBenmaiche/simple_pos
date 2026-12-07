@@ -1,85 +1,152 @@
 # simple_pos — Performance Optimization Backlog
 
-Full-repo pass, file/line-referenced. See [CLAUDE.md](CLAUDE.md) for architecture context this backlog assumes (offline-first: Hive local DB is the system of record, Supabase is a background sync target — "the database" below means the local Hive layer unless stated otherwise).
+See [CLAUDE.md](CLAUDE.md) for the architecture this backlog assumes (offline-first: the Hive local DB is the system of record, Supabase is a background sync target — "the database" below means the local Hive layer unless stated otherwise).
+
+**Status (2026-12-07): every section below is done.** Each section keeps the original problem statement and ends with a **Done** line describing what was actually changed. Two items (§6, §8) were done as lighter variants of the original fix direction; the reasons are given there. Line numbers in the problem statements refer to the code before the change.
+
+**One manual step remains:** run the migration at the end of [supabase/schema.sql](supabase/schema.sql) in the Supabase SQL editor (it adds `server_updated_at`; see §3). Until then sync still works, but every cycle re-downloads every table.
+
+Tests covering this work: `test/data_layer_test.dart` (find, outbox index, bulk import, sync merge), `test/sort_utils_test.dart` (new sort == old sort), `test/stock_import_idempotency_test.dart`.
 
 ---
 ## 1. Local database layer has no indexing — every read is a full-table scan
 
-The core read primitive, `StoreRef.find()` in `lib/services/local_database/hive_database.dart:149-189`, always does `for (final key in box.keys)` — it loads and deep-normalizes **every record in the Hive box**, then applies filter/sort/limit in Dart memory. There is no index of any kind. Every "query" elsewhere in the app that calls `.find()` is a full-table scan + full deep copy.
-→ Fix direction: add real indexed lookups (an in-memory `Map<key, id>` cache per store, or switch to sqflite/drift with actual SQL indexes) instead of a linear scan wrapped in a query-looking API.
+The core read primitive, `StoreRef.find()` in `hive_database.dart`, always did `for (final key in box.keys)` — it loaded and deep-normalized **every record in the Hive box**, then applied filter/sort/limit in Dart memory. Every "query" that called `.find()` was a full-table scan + full deep copy. It also copied each record **before** testing the filter, and `Finder(limit: 1)` didn't stop the loop. Several table classes (`getProductsByStore`, `getCustomers`, `getInvoices`, `getItemsByInvoiceId`, `getProductByCode`/`getProductByName`, the alias lookups) fetched a whole table and filtered it afterwards in Dart.
 
-Specific call sites that scan a full table when a filter could narrow it at the query layer instead of in Dart afterward:
-- `lib/services/local_database/model/tablestock.dart:393-407` (`getProductsByStore`)
-- `lib/services/local_database/model/tablecustomers.dart:44-58` (`getCustomers`)
-- `lib/services/local_database/model/tableinvoice.dart:44-58` (`getInvoices`), `:197-210` (`getItemsByInvoiceId`)
-→ Fix direction: pass `Filter.equals('store_id', storeId)` / `Filter.equals('invoice_id', invoiceId)` into `Finder` (already supported, used in `local_sale_service.dart:233-236`) instead of filtering the full result in a Dart loop.
-
-`tablestock.dart:81-111` (`getProductByCode`, `getProductByName`) call `getProductsByStore` (full scan) then linear-search for one record. These run **on every barcode scan / name entry during checkout** (`vendre.dart:73,75`), every CSV import row, and 2-3x per item during AI-image import matching.
-→ Fix direction: maintain an indexed in-memory map (`codeBar → product`, `name → product`) per store, refreshed on write, instead of re-scanning per lookup.
+**Done:**
+- `find()` tests the filter on the raw stored map and only copies matches; with a `limit` and no sort it stops as soon as it has enough.
+- `Filter.custom(test)` covers matches `Filter.equals` can't express (trimmed/lower-cased names, ids stored as int or String), and every call site above now filters inside `Finder`.
+- `forEachRaw` visits rows without copying them, for building lookup maps in one pass.
+- The one persistent index is on `sync_outbox` (`table|record_sync_id → key`, kept by `DBfactory`), because every single write looked up the outbox.
+- Product/customer lists are deliberately **not** cached: once filtering happens before copying, scanning a few thousand raw rows is cheap, and a persistent cache would go stale whenever sync writes.
 
 ## 2. N+1 patterns
 
-- **CSV import (products)** — `lib/pages/stock.dart:161-177` loops a row at a time, each `upsertRecord` doing up to 2 full-table scans plus its own insert/update, each of which independently calls `SyncService.flush()` on web. Importing N products = N sequential full scans + **N full sync passes**.
-- **CSV import (customers)** — `lib/pages/customers.dart:155-171`, same pattern: one DB write + one sync flush per row.
-- **AI-image import matching** — `lib/components/product_matching_dialog.dart:45-101` loops extracted products doing up to 3 sequential full-table scans each; `lib/services/cubits/import_cubit.dart:50-92` then loops again doing one read + one write + one sync flush **per item, sequentially**.
-- **Daily-sales aggregation** — `lib/pages/overview.dart:202-254` (`_getSalesDataForPeriod`) awaits `getItemsByInvoiceId` **one invoice at a time** for every invoice in the selected range, each call itself a full `invoice_items` table scan.
-→ Fix direction (all of the above): batch the whole operation inside a single pass — build any needed index once, do all writes, then call `SyncService.flush()` once at the end instead of per row/item.
+- **CSV product import** looped one row at a time, each `upsertRecord` doing up to 2 full scans plus its own write and `SyncService.flush()` — N products = N full sync passes.
+- **CSV customer import**: one write + one sync flush per row.
+- **AI-image import matching** (`product_matching_dialog.dart`) did up to 3 full scans per extracted product (and a full alias scan per keystroke in the typeahead); `import_cubit.dart` then did one read + one write + one sync flush per item.
+- **Daily-sales aggregation** fetched `invoice_items` one invoice at a time, each a full table scan.
+
+**Done:**
+- `DStockTable.importRecords` reads the store's products once into code/name maps, applies every row in one transaction, then runs the stock-level notification check once and schedules one sync.
+- Customer import reuses one table object. Writes no longer wait for the network (below), so per-row inserts are cheap.
+- The matching dialog loads products and aliases once into maps; the typeahead is synchronous over those maps; the busy-wait on the sync was removed.
+- `import_cubit` uses the atomic `updateStockAndMinStock(addAmount:)` and reads the store once.
+- `getItemsByInvoiceIds` groups all items of a date range in one scan.
+- Writes call `SyncService.scheduleSync()`, a 300 ms debounce, instead of awaiting `flush()`. Saves and checkout return as soon as the local write is done, and a burst of writes shares one sync.
 
 ## 3. Sync engine inefficiency
 
-- `lib/services/sync/sync_service.dart:106-115` (`_pullRemoteTable`) — on **every** sync tick (default 20s) and every realtime event, pulls **all 8 tables in full** with no filter on `updated_at`. Re-downloads the entire remote dataset every time, forever.
-  → Fix direction: track `last_synced_at` per table and add `.gt('updated_at', lastSyncedAt)` (requires a Postgres index on `updated_at`) to make pulls incremental.
-- `lib/services/sync/sync_service.dart:77-94` (`_pushPendingOperations`) — pushes outbox rows one at a time instead of batching.
-  → Fix direction: group pending rows by table/operation and send as a single `upsert([...], onConflict: 'sync_id')` call.
-- `lib/services/supabase/web_realtime_service.dart:28-49` — opens one realtime channel per table (6 channels); any change on any of them triggers a full 8-table resync. A single remote row change fans out into a full re-download for every connected client.
-  → Fix direction: fewer channels where possible, and make the pull incremental (above) so the fan-out cost drops.
+One pull cycle cost O(R × N) record copies per table, plus R IndexedDB writes (web) every 20 s:
+- **Per-row full-table scan on merge.** `_mergeRemoteRow` looked up each remote row's `sync_id` with a full `find()`.
+- **Foreign-key remapping did more full scans per row.** Each child row scanned its parent table.
+- **Outbox full scan per merged row.**
+- **Unchanged rows were rewritten every cycle.**
+- **Every table was pulled in full on every tick.**
+- **Pulls had no paging**, so a table over `max_rows` (default 1,000) was silently truncated.
+- **Pushes went one row at a time.**
+- **Realtime used 6 channels**, and every event triggered a full resync.
+
+**Done:**
+- **Lookup maps.** Each pull builds `sync_id → local key` maps once per table (pulled table and parents), and newly inserted rows are added to them. Outbox removal uses the outbox index.
+- **Unchanged rows are skipped.** A local row that is `synced` with the same `updated_at` (compared as dates: the client writes `…Z`, Postgres returns `…+00:00`) causes no write. A newer **pending** local edit is kept.
+- **Incremental, paged pull.** Each table stores a watermark (`sync_wm_<table>` in Hive meta) on the new server-set column `server_updated_at`. The watermark comes from the server, not the device, so devices with skewed clocks can't miss rows.
+  - The query is `server_updated_at >= watermark − 5 s`, ordered by `(server_updated_at, sync_id)`, paged 1,000 at a time until a page comes back empty. The 5 s overlap re-reads a few rows, which the unchanged-row skip makes free.
+  - Last-writer-wins still uses the client `updated_at`, so conflict behavior is unchanged.
+  - If the column doesn't exist yet (Postgrest error `42703`), the pull falls back to a full paged pull ordered by `sync_id`.
+- **Batched push.**
+  - Upserts are grouped by table (parents first) and by identical column set, because a bulk upsert fills missing columns with NULL. They go out in chunks of 200.
+  - Deletes go last, in reverse table order, as `delete().inFilter('sync_id', …)`.
+  - If a chunk fails, it is retried row by row so failures are recorded per row.
+  - `DBfactory.completeUploads` marks rows synced and clears outbox rows in one transaction. It skips any row that was edited during the upload, so that edit is no longer lost.
+- **Coalesced cycles.** A trigger during a running sync sets a rerun flag instead of starting a second sync.
+- **Realtime.** One channel with 6 bindings; each event calls `scheduleSync()`, so a burst of events causes one incremental pull.
+- **Bugs fixed on the way.**
+  - The record id was passed where the outbox key was expected when marking records synced.
+  - An alias whose product or store no longer exists was retried forever. It is now deleted locally and its delete is queued.
+- Debug builds log per-table pulled/written counts and the cycle duration.
 
 ## 4. App startup — blocking work before first frame
 
-- `lib/main.dart:20-26` — `main()` sequentially awaits Supabase init, DB open (including the full-table integrity scans below), auth init, and sync init, all before `runApp()`. First frame is blocked behind this chain, which only gets slower as local data grows.
-  → Fix direction: call `runApp()` immediately with a splash/loading screen, run DB open + integrity scans + auth check asynchronously, swap in the real UI once ready.
-- `lib/services/local_database/dbFactory.dart:365-412` (`_ensureSyncMetadata`) — runs on every startup, full-scans **all 8** sync-managed tables to check/repair sync metadata, queuing re-upserts for unsynced rows.
-  → Fix direction: skip unless a schema/migration flag says it's needed, or run lazily in the background after first frame.
-- `lib/services/local_database/dbFactory.dart:318-336` (`_cleanupCorruptProductAliases`) — also runs every startup, and does a nested full `product_aliases` scan **inside** its outer loop (O(N×M)).
-  → Fix direction: load `product_aliases` once into a `Set` of valid `sync_id`s before the loop.
-- No deferred imports anywhere in `lib/` — PDF/report/barcode code (`pdf`, `printing`, `arabic_reshaper`, `bidi`) and rarely-used screens are compiled into the main bundle/initial load graph. Matters most for the web target (`useSupabaseWeb`) where this affects initial bundle size.
+- `main()` awaited Supabase init, DB open (with integrity scans), auth init and sync init before `runApp()`.
+- `_ensureSyncMetadata` re-queued unsynced rows on every start (one outbox scan each).
+- `_cleanupCorruptProductAliases` was O(N×M).
+- There were no deferred imports: PDF/Arabic-shaping/Gemini code was in the initial web bundle.
+
+**Done:**
+- `runApp()` runs immediately with a loading screen (`Bootstrap` in `main.dart`). The same init chain runs behind it, in the same order.
+- `_ensureSyncMetadata` skips rows that already have an outbox entry (index lookup).
+- `_cleanupCorruptProductAliases` is two linear passes, and it keeps queued deletes for aliases that are already gone.
+- `services/pdf/pdf_documents.dart`, `services/gemini_service.dart` and `services/utils/image_downscale.dart` are imported `deferred` and loaded on first use.
 
 ## 5. UI rebuild / list performance
 
-- `lib/pages/history.dart:456-498` — each invoice's `ExpansionTile` wraps a `FutureBuilder` whose `future:` is a fresh inline expression (`getItemsByInvoiceId(...)`), and `ExpansionTile` builds `children` eagerly — **every visible invoice triggers its own full table scan immediately**, not on-expand, and any rebuild re-triggers it.
-  → Fix direction: fetch lazily on `onExpansionChanged`, and cache the `Future` per invoice id in a field instead of creating it in `itemBuilder`.
-- `lib/pages/overview.dart:1209-1523` — `build()` contains two fully duplicated widget trees (wide vs. narrow layout branches), doubling widget-allocation cost on every rebuild.
-  → Fix direction: a shared helper/`LayoutBuilder` building the list once.
-- ~~Missing list-item `Key`s~~ — fixed in the 2026-12 cleanup: overview product cards (`_buildProductCard`) and history invoice cards now have `ValueKey`s, and the overview list is no longer built twice for the wide/narrow layouts (the rest of those two layout branches is still duplicated).
-- `lib/services/utils/sort_utils.dart` — called on **every keystroke** in search boxes (`overview.dart`, `stock.dart`). Its comparators (`_compareLatinNames`/`_compareArabicNames`) recompute normalization (~50+ sequential `replaceAll` calls total) **per comparison** during sort instead of once per item, and `_hasArabicCharacters`/`_hasLatinCharacters` allocate a new `RegExp` on every call.
-  → Fix direction: Schwartzian transform (precompute each item's sort key once, O(n)), hoist `RegExp`s to `static final` constants.
-- `lib/components/AutoComplete.dart:110-127` — rebuilds its `FilteringTextInputFormatter` `RegExp` on every `build()`, and `optionsBuilder` does an undebounced linear scan over all product names on every keystroke.
+- `history.dart` created a fresh items future per invoice in `itemBuilder`, so every rebuild re-scanned `invoice_items`.
+- `overview.dart` `build()` had two fully duplicated layout trees (wide/narrow).
+- `sort_utils.dart` normalized names (~50 `replaceAll`s) per comparison and built `RegExp`s per call — on every search keystroke.
+- `AutoComplete.dart` rebuilt its formatter `RegExp` per build and lower-cased every suggestion per keystroke.
+
+**Done:**
+- History caches the items future per invoice id; the cache is cleared when invoices reload.
+- Overview's sections (search, dates, sort, actions incl. Daily Sales, totals, product list) are shared builders used by both layouts. This also gave the narrow layout its missing Daily Sales button.
+- `sort_utils` computes each item's sort key once (decorate-sort-undecorate) and hoists all `RegExp`s. A test checks the order is identical to the old implementation on random mixed Arabic/Latin data.
+- `AutoComplete` keeps static formatters and lower-cases suggestions once per list.
+- (Already done earlier: `ValueKey`s on overview product cards and history invoice cards.)
 
 ## 6. Daily-sales analytics has no caching or server-side aggregation
 
-`overview.dart:_getSalesDataForPeriod`/`_getDailySalesData` (lines 202-258) recompute the full aggregation (grouping by product, summing qty/profit) **from raw invoice_items from scratch** every time the date/range changes, including the N+1 per-invoice fetch from §2. The sale transaction (`local_sale_service.dart:92-120`) already computes per-line profit/total at checkout time but discards it instead of rolling it into a daily aggregate.
-→ Fix direction: maintain a `daily_sales`-style local aggregate table, updated transactionally inside `LocalSaleService.sellCart`, and have the Daily Sales view read that directly.
+The Daily Sales view re-aggregated from raw `invoice_items` on every date change, with the N+1 fetch from §2.
+
+**Done (lighter variant):**
+- One grouped pass (`getItemsByInvoiceIds`), with the result cached per (date, store) and cleared when data reloads.
+- **Why not a `daily_sales` aggregate table:**
+  - It would be a 9th synced table, which needs a schema change.
+  - It would also need to be kept consistent through voids and through sync from other devices.
+  - The one-pass computation already takes milliseconds.
+- **Bug fixed:** sales are now grouped by **local** date. Before, sales between midnight and 1 am (UTC+1) landed on the previous day.
+- **Related bug:** the profit range no longer includes the day before the start date.
 
 ## 7. Hot-path logging
 
-93 `print()` calls across 16 files in `lib/` (notably `sync_service.dart`, every write path in `tablestock.dart`, startup cleanup in `dbFactory.dart`) run on every sync tick / every DB write — in debug **and** release, since Dart does not strip `print()` in release builds. `analysis_options.yaml` has no `avoid_print` lint to catch new ones.
-→ Fix direction: replace with a logger gated behind `kDebugMode`, or remove from hot paths.
+93 `print()` calls ran on every sync tick / DB write, in debug **and** release.
+
+**Done:**
+- All replaced with `logDebug` (`services/utils/log.dart`), which is silent outside debug builds.
+- Auth logs no longer print the login email or the expected username.
+- `avoid_print` is enabled, so new ones are flagged.
 
 ## 8. Duplicate work across pages — no shared state
 
-Every page (`overview.dart`, `stock.dart`, `history.dart`, `customers.dart`, `vendre.dart`) independently subscribes to `WebRealtimeService.changes` and, on a relevant table change, independently re-runs its own full local fetch. There's no shared repository/cubit holding the current product/customer/invoice list — each screen keeps a private copy fetched via its own full table scan.
-- `overview.dart._loadData` fetches all customers to sum `debt` and all invoices to sum `profit` (History no longer computes totals since the 2026-12 cleanup, but still fetches all invoices itself).
-→ Fix direction: introduce a single `Cubit`/repository for stock/customers/invoices that all pages subscribe to, fetched once and updated incrementally.
+Every page subscribed to `WebRealtimeService.changes` (web only, fired on the raw event before any data had been pulled) and re-ran its own full local fetch.
+
+**Done (lighter variant):**
+- `SyncService.changes` (`Stream<Set<String>>`) emits the tables where a pull actually wrote rows, after the merge. It works on every platform. All five pages listen to it, and `WebRealtimeService.changes` was removed.
+- Pages keep their own loading, which is now cheap (§1).
+- A shared repository/cubit was not introduced: it's a large refactor of every page, and the per-page reload was only expensive because of the scans fixed in §1 and §3.
 
 ## 9. Heavy main-isolate work
 
-- PDF/barcode generation (`overview.dart:331-375` barcode printing, `:377-486` low-stock PDF export, `history.dart:20-98` invoice PDF) runs on the main isolate via `pw.Document`/`Printing.layoutPdf` — fine for small jobs, but blocks the UI for large batches with no `compute()` offload.
-- `overview.dart:778-816` (`_addProductFromImage`) reads a full-resolution picked image into memory and base64-encodes the **raw, unresized bytes** for the Gemini API call — large phone-camera photos mean a slow synchronous encode plus a slow upload.
-  → Fix direction: downscale/compress client-side (~1500px max dimension, JPEG quality ~80) before sending to Gemini.
+PDF generation ran on the main isolate, and the AI import sent full-resolution photos to Gemini.
+
+**Done:**
+- `services/pdf/pdf_documents.dart` builds every PDF (invoice, barcode labels, stock report) from plain data in `compute`: a background isolate on mobile/desktop, inline on web.
+- The Arabic font is loaded once per session.
+- Single-product barcode labels now use the Arabic font and shaping like the batch sheet (they printed without them before).
+- The low-stock report reuses the products already on screen.
+- Photos are downscaled before upload (longest side ≤ 1500 px, JPEG quality 80, EXIF rotation applied, in `compute`). If decoding fails, or the result isn't smaller, the original is sent.
+- Gemini gets the real MIME type instead of always `image/jpeg`.
 
 ## 10. Build/release config
 
-`analysis_options.yaml` only includes `flutter_lints` defaults — no `avoid_print`, no `prefer_const_constructors`/`prefer_const_literals_to_create_immutables`, which would have caught both the `print()` sprawl (§7) and many non-const `Text`/`SizedBox`/`EdgeInsets` built unnecessarily on every rebuild in `overview.dart`/`stock.dart`/`history.dart`/`customers.dart`. No `--split-debug-info` or deferred-component setup for the web build (ties to §4's deferred-imports note).
+`analysis_options.yaml` only included `flutter_lints` defaults.
+
+**Done:**
+- Enabled `avoid_print`, `prefer_const_constructors`, `prefer_const_literals_to_create_immutables` and `prefer_const_declarations`, and applied the const fixes with `dart fix`.
+- `--split-debug-info` only applies to native builds; for the web target, bundle size is addressed by the deferred imports in §4.
+
+## Other bug fixed along the way
+
+- **Checkout froze when a sold product crossed its low-stock threshold.** `sellCart` created the stock notification inside its transaction, which opened a nested transaction on the same serial queue and deadlocked. The checks now run after the transaction commits (as `voidInvoice` already did).
 
 ## Forward-looking note: images
 

@@ -59,6 +59,6 @@ class CustomerAccountService {
       );
     });
 
-    await SyncService.instance.flush();
+    SyncService.instance.scheduleSync();
   }
 }

@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_typeahead/flutter_typeahead.dart';
 import 'package:simple_pos/services/local_database/model/tablestock.dart';
 import 'package:simple_pos/services/local_database/model/tablealiases.dart';
-import 'package:simple_pos/services/local_database/dbFactory.dart';
+import 'package:simple_pos/services/utils/log.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:simple_pos/services/cubits/import_cubit.dart';
 import 'package:simple_pos/services/cubits/notification_cubit.dart';
@@ -42,8 +42,69 @@ class _ProductMatchingDialogState extends State<ProductMatchingDialog> {
     super.dispose();
   }
 
+  final DStockTable _stockTable = DStockTable();
+
+  // Lookup data for this store, loaded once (and again after a cloud sync)
+  // instead of re-scanning the alias and stock tables for every item and,
+  // in the search box, for every product on every keystroke.
+  List<Map<String, dynamic>> _storeProducts = [];
+  Map<String, Map<String, dynamic>> _productByName = {};
+  Map<String, Map<String, dynamic>> _aliasByNameInStore = {};
+  Map<String, Map<String, dynamic>> _aliasByNameGlobal = {};
+  Map<int, List<String>> _aliasNamesByProductId = {};
+
+  static String _nameKey(Object? name) =>
+      (name?.toString() ?? '').trim().toLowerCase();
+
+  Future<void> _loadLookups() async {
+    final storeId = widget.storeId;
+    final products = await _stockTable.getProductsByStore(storeId);
+    final aliases = await DAliasesTable().getAllAliases();
+
+    // getProductsByStore is id-descending: keeping the first entry per name
+    // keeps the highest id, like getProductByName.
+    final productByName = <String, Map<String, dynamic>>{};
+    for (final product in products) {
+      productByName.putIfAbsent(_nameKey(product['productName']), () => product);
+    }
+
+    // Aliases are in id order: the first per name is what the single-name
+    // lookups (getAliasForName / getAliasForNameGlobal) returned.
+    final aliasByNameInStore = <String, Map<String, dynamic>>{};
+    final aliasByNameGlobal = <String, Map<String, dynamic>>{};
+    final aliasNamesByProductId = <int, List<String>>{};
+    for (final alias in aliases) {
+      final key = _nameKey(alias['alias_name']);
+      aliasByNameGlobal.putIfAbsent(key, () => alias);
+      if (alias['store_id'] == storeId) {
+        aliasByNameInStore.putIfAbsent(key, () => alias);
+        aliasNamesByProductId
+            .putIfAbsent(alias['product_id'] as int, () => [])
+            .add(alias['alias_name'].toString().toLowerCase());
+      }
+    }
+
+    _storeProducts = products;
+    _productByName = productByName;
+    _aliasByNameInStore = aliasByNameInStore;
+    _aliasByNameGlobal = aliasByNameGlobal;
+    _aliasNamesByProductId = aliasNamesByProductId;
+  }
+
+  /// The local product an alias points to: by sync_id first, then by the
+  /// local product_id.
+  Future<Map<String, dynamic>?> _productForAlias(Map<String, dynamic> alias) async {
+    final productSyncId = alias['product_sync_id']?.toString();
+    if (productSyncId != null && productSyncId.isNotEmpty) {
+      final product = await _stockTable.getProductBySyncId(productSyncId);
+      if (product != null) return product;
+    }
+    final productId = alias['product_id'] as int?;
+    return productId == null ? null : _stockTable.getProductById(productId);
+  }
+
   Future<void> _initializeMatchingData() async {
-    final aliasTable = DAliasesTable();
+    await _loadLookups();
     final List<Map<String, dynamic>> data = [];
 
     for (var item in widget.extractedProducts) {
@@ -51,33 +112,17 @@ class _ProductMatchingDialogState extends State<ProductMatchingDialog> {
       final qty = item['quantity']!;
 
       // Check for alias
-      final aliasMatch = await aliasTable.getAliasForName(name, widget.storeId);
+      final aliasMatch = _aliasByNameInStore[_nameKey(name)];
       int? matchedProductId;
       String? matchedProductName;
 
       if (aliasMatch != null) {
-        final productSyncId = aliasMatch['product_sync_id']?.toString();
-
-        if (productSyncId != null && productSyncId.isNotEmpty) {
-          final stockTable = DStockTable();
-          final product = await stockTable.getProductBySyncId(productSyncId);
-          if (product != null) {
-            matchedProductId = product['id'] as int;
-            matchedProductName = product['productName'] as String?;
-          }
-        }
-
-        if (matchedProductId == null) {
-          final productId = aliasMatch['product_id'] as int;
-          final stockTable = DStockTable();
-          final product = await stockTable.getProductById(productId);
-          matchedProductId = product?['id'] as int?;
-          matchedProductName = product?['productName'] as String?;
-        }
+        final product = await _productForAlias(aliasMatch);
+        matchedProductId = product?['id'] as int?;
+        matchedProductName = product?['productName'] as String?;
       } else {
         // Also check for exact name match
-        final stockTable = DStockTable();
-        final productMatch = await stockTable.getProductByName(name, widget.storeId);
+        final productMatch = _productByName[_nameKey(name)];
         if (productMatch != null) {
           matchedProductId = productMatch['id'] as int;
           matchedProductName = productMatch['productName'] as String?;
@@ -120,44 +165,33 @@ class _ProductMatchingDialogState extends State<ProductMatchingDialog> {
     final name = (item['nameController'] as TextEditingController).text;
     if (name.trim().isEmpty) return;
 
-    print('🔍 Suggesting match for: \"$name\" in store: ${widget.storeId}');
-
-    final aliasTable = DAliasesTable();
-    final stockTable = DStockTable();
+    logDebug('Suggesting match for: "$name" in store: ${widget.storeId}');
+    final key = _nameKey(name);
 
     // 1. Try to find a match locally first
-    Map<String, dynamic>? aliasMatch = await aliasTable.getAliasForName(name, widget.storeId);
-    Map<String, dynamic>? productMatch = await stockTable.getProductByName(name, widget.storeId);
+    Map<String, dynamic>? aliasMatch = _aliasByNameInStore[key];
+    Map<String, dynamic>? productMatch = _productByName[key];
 
-    // 2. If no match was found locally, try to sync from cloud and search again
+    // 2. If no match was found locally, sync from the cloud and search again.
+    //    flush() waits for a sync that is already running (and the re-run
+    //    this request adds), so no polling is needed.
     if (aliasMatch == null && productMatch == null) {
-      print('⚠️ No local match found. Trying to sync from cloud...');
-
-      // Wait if a sync is already running
-      while (SyncService.instance.isSyncRunning) {
-        await Future.delayed(const Duration(milliseconds: 500));
-      }
-
+      logDebug('No local match found. Syncing from cloud...');
       await SyncService.instance.flush();
-      print('✅ Cloud sync completed. Re-checking for matches...');
-
-      // Re-check local database
-      aliasMatch = await aliasTable.getAliasForName(name, widget.storeId);
-      productMatch = await stockTable.getProductByName(name, widget.storeId);
+      await _loadLookups();
+      aliasMatch = _aliasByNameInStore[key];
+      productMatch = _productByName[key];
     }
 
     // 3. If still no match, try searching for the alias GLOBALLY (across all stores)
     if (aliasMatch == null && productMatch == null) {
-      print('🌍 Trying global alias search...');
-      final globalAlias = await aliasTable.getAliasForNameGlobal(name);
+      final globalAlias = _aliasByNameGlobal[key];
       if (globalAlias != null) {
-        print('✅ Global alias found: ${globalAlias['alias_name']}');
         final productSyncId = globalAlias['product_sync_id']?.toString();
         if (productSyncId != null && productSyncId.isNotEmpty) {
-          final product = await stockTable.getProductBySyncId(productSyncId);
+          final product = await _stockTable.getProductBySyncId(productSyncId);
           if (product != null) {
             aliasMatch = globalAlias; // Treat as a match since the product exists locally
-            print('🔗 Global alias linked to local product: ${product['productName']}');
           }
         }
       }
@@ -165,33 +199,11 @@ class _ProductMatchingDialogState extends State<ProductMatchingDialog> {
 
     // 4. Handle alias match
     if (aliasMatch != null) {
-      print('✅ Alias found: ${aliasMatch['alias_name']} -> ProductID: ${aliasMatch['product_id']}');
-
-      final productSyncId = aliasMatch['product_sync_id']?.toString();
-      int? matchedProductId;
-      String? matchedProductName;
-
-      if (productSyncId != null && productSyncId.isNotEmpty) {
-        final product = await stockTable.getProductBySyncId(productSyncId);
-        if (product != null) {
-          matchedProductId = product['id'] as int;
-          matchedProductName = product['productName'];
-          print('🔗 Linked via SyncID: $matchedProductName');
-        }
-      }
-
+      final product = await _productForAlias(aliasMatch);
+      final matchedProductId = product?['id'] as int?;
+      final matchedProductName = product?['productName'] as String?;
       if (matchedProductId == null) {
-        final productId = aliasMatch['product_id'] as int?;
-        if (productId != null) {
-          final product = await stockTable.getProductById(productId);
-          if (product != null) {
-            matchedProductId = product['id'] as int;
-            matchedProductName = product['productName'];
-            print('🔗 Linked via LocalID: $matchedProductName');
-          } else {
-            print('❌ Alias found, but Product ID $productId not found in local stock');
-          }
-        }
+        logDebug('Alias found, but its product is not in local stock');
       }
 
       if (matchedProductId != null) {
@@ -206,7 +218,6 @@ class _ProductMatchingDialogState extends State<ProductMatchingDialog> {
 
     // 5. Handle exact name match in stock
     if (productMatch != null) {
-      print('✅ Exact name match found: ${productMatch['productName']}');
       setState(() {
         item['matchedProductId'] = productMatch?['id'];
         item['matchedProductName'] = productMatch?['productName'];
@@ -216,7 +227,6 @@ class _ProductMatchingDialogState extends State<ProductMatchingDialog> {
     }
 
     // No match found after local, remote, and global attempts
-    print('❌ No match found for \"$name\" in store ${widget.storeId} (even after sync and global search)');
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text("لم يتم العثور على منتج مطابق")),
@@ -282,38 +292,17 @@ class _ProductMatchingDialogState extends State<ProductMatchingDialog> {
                               Expanded(
                                 child: TypeAheadField<Map<String, dynamic>>(
                                   controller: item['controller'] as TextEditingController,
-                                  suggestionsCallback: (pattern) async {
-                                    final stockTable = DStockTable();
-                                    final storeId = widget.storeId;
+                                  suggestionsCallback: (pattern) {
                                     final query = pattern.toLowerCase();
-
-                                    final allProducts = await stockTable.getProductsByStore(storeId);
-
-                                    // Find products where name matches OR any of its aliases match
-                                    final matchingProducts = <Map<String, dynamic>>[];
-
-                                    for (var p in allProducts) {
+                                    // Products whose name matches OR one of
+                                    // whose saved names (aliases) matches.
+                                    return _storeProducts.where((p) {
                                       final name = (p['productName'] as String).toLowerCase();
-                                      if (name.contains(query)) {
-                                        matchingProducts.add(p);
-                                        continue;
-                                      }
-
-                                      // Check all aliases for this product
-                                      final db = await DBfactory.getDatabase();
-                                      final aliasSnapshots = await DBfactory.productAliasesStore.find(db);
-                                      final hasMatchingAlias = aliasSnapshots.any((s) {
-                                        final record = s.value;
-                                        return record?['product_id'] == p['id'] &&
-                                               record?['alias_name']?.toString().toLowerCase().contains(query) == true &&
-                                               record?['store_id'] == storeId;
-                                      });
-
-                                      if (hasMatchingAlias) {
-                                        matchingProducts.add(p);
-                                      }
-                                    }
-                                    return matchingProducts;
+                                      if (name.contains(query)) return true;
+                                      final aliasNames = _aliasNamesByProductId[p['id']];
+                                      return aliasNames != null &&
+                                          aliasNames.any((alias) => alias.contains(query));
+                                    }).toList();
                                   },
                                   itemBuilder: (context, product) {
                                     return ListTile(

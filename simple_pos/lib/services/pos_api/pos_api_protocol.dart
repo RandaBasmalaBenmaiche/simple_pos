@@ -1,0 +1,58 @@
+/// Wire format of the POS API (see POS_API.md). Shared by the POS (server)
+/// and documented for clients such as the phone scanner app.
+library;
+
+/// Realtime channel of a store's POS API.
+String posApiTopic(int storeId) => 'pos-api:$storeId';
+
+/// Broadcast event names.
+abstract final class PosApiEvents {
+  static const request = 'request';
+  static const response = 'response';
+}
+
+/// Request types.
+abstract final class PosApiRequests {
+  static const ping = 'ping';
+  static const lookup = 'lookup';
+  static const cartAdd = 'cart_add';
+  static const createProduct = 'create_product';
+  static const addStock = 'add_stock';
+}
+
+/// Stable error codes returned in `error_code`.
+abstract final class PosApiErrors {
+  static const notFound = 'not_found';
+  static const alreadyExists = 'already_exists';
+  static const invalid = 'invalid';
+  static const insufficientStock = 'insufficient_stock';
+  static const checkoutClosed = 'checkout_closed';
+  static const wrongStore = 'wrong_store';
+  static const unknownType = 'unknown_type';
+  static const internal = 'internal';
+}
+
+/// A request the POS refuses, with a stable [code] and an Arabic [message]
+/// the client can show as is.
+class PosApiException implements Exception {
+  const PosApiException(this.code, this.message);
+
+  final String code;
+  final String message;
+
+  @override
+  String toString() => 'PosApiException($code): $message';
+}
+
+/// The request/response envelope inside a broadcast message. Depending on
+/// how a message was sent (websocket or REST fallback), the envelope may be
+/// the message itself or nested under `payload`; this finds it.
+Map<String, dynamic>? unwrapEnvelope(Map<String, dynamic> message) {
+  Object? current = message;
+  for (var depth = 0; depth < 3 && current is Map; depth++) {
+    final map = Map<String, dynamic>.from(current);
+    if (map['id'] != null) return map;
+    current = map['payload'];
+  }
+  return null;
+}

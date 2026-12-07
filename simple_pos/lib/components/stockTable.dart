@@ -13,6 +13,16 @@ class POSStockItemsTable extends StatefulWidget {
   final Function(int index) onDelete;
   final VoidCallback onStockUpdated;
 
+  /// Ids of the products checked for barcode printing / bulk actions.
+  final Set<int> selectedIds;
+  final ValueChanged<int> onToggleSelected;
+
+  /// Check (true) or uncheck (false) every listed product.
+  final ValueChanged<bool> onToggleAll;
+
+  /// Enable/disable one product.
+  final void Function(int id, bool active) onActiveChanged;
+
   const POSStockItemsTable({
     super.key,
     required this.items,
@@ -21,6 +31,10 @@ class POSStockItemsTable extends StatefulWidget {
     required this.onMinStockChanged,
     required this.onDelete,
     required this.onStockUpdated,
+    required this.selectedIds,
+    required this.onToggleSelected,
+    required this.onToggleAll,
+    required this.onActiveChanged,
   });
 
   @override
@@ -61,6 +75,7 @@ class _POSStockItemsTableState extends State<POSStockItemsTable> {
   }
 
   Color _getCardColor(Map<String, dynamic> item) {
+    if (!isProductActive(item)) return Colors.grey[300]!;
     final stock = double.tryParse(item['productQuantity']?.toString() ?? '0') ?? 0;
     final minStock = item['min_stock'] as int? ?? 0;
 
@@ -72,6 +87,10 @@ class _POSStockItemsTableState extends State<POSStockItemsTable> {
       return Colors.green[100]!;
     }
   }
+
+  bool get _allSelected =>
+      widget.items.isNotEmpty &&
+      widget.items.every((item) => widget.selectedIds.contains(item['id'] as int));
 
   Future<void> _scrollBy(double delta) async {
     if (!_scrollController.hasClients) return;
@@ -100,13 +119,33 @@ class _POSStockItemsTableState extends State<POSStockItemsTable> {
               color: MyColors.mainColor(context),
               borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
             ),
-            child: const Row(
+            child: Row(
               children: [
-                Expanded(flex: 2, child: Text("سعر البيع", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 18))),
-                Expanded(flex: 2, child: Text("الكمية", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 18))),
-                Expanded(flex: 4, child: Text("الاسم", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 18))),
-                Expanded(flex: 3, child: Text("الكود", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 18))),
-                SizedBox(width: 48),
+                SizedBox(
+                  width: 40,
+                  child: Tooltip(
+                    message: "تحديد الكل",
+                    child: Checkbox(
+                      value: _allSelected
+                          ? true
+                          : (widget.selectedIds.isEmpty ? false : null),
+                      tristate: true,
+                      side: const BorderSide(color: Colors.white, width: 2),
+                      onChanged: (_) => widget.onToggleAll(!_allSelected),
+                    ),
+                  ),
+                ),
+                const SizedBox(
+                  width: 56,
+                  child: Text("مفعّل",
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                ),
+                const Expanded(flex: 2, child: Text("سعر البيع", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 18))),
+                const Expanded(flex: 2, child: Text("الكمية", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 18))),
+                const Expanded(flex: 4, child: Text("الاسم", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 18))),
+                const Expanded(flex: 3, child: Text("الكود", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 18))),
+                const SizedBox(width: 48),
               ],
             ),
           ),
@@ -236,6 +275,32 @@ class _POSStockItemsTableState extends State<POSStockItemsTable> {
                     ),
                     child: Row(
                       children: [
+                        SizedBox(
+                          width: 40,
+                          child: Tooltip(
+                            message: "تحديد لطباعة الباركود",
+                            child: Checkbox(
+                              value: widget.selectedIds.contains(itemId),
+                              onChanged: (_) => widget.onToggleSelected(itemId),
+                            ),
+                          ),
+                        ),
+                        SizedBox(
+                          width: 56,
+                          child: Tooltip(
+                            message: isProductActive(item)
+                                ? "مفعّل: يظهر في تقارير المخزون المنخفض"
+                                : "معطّل: لا يظهر في تقارير المخزون المنخفض",
+                            child: Transform.scale(
+                              scale: 0.8,
+                              child: Switch(
+                                value: isProductActive(item),
+                                onChanged: (value) =>
+                                    widget.onActiveChanged(itemId, value),
+                              ),
+                            ),
+                          ),
+                        ),
                         Expanded(
                           flex: 2,
                           child: Text(
@@ -292,8 +357,14 @@ class _POSStockItemsTableState extends State<POSStockItemsTable> {
                         Expanded(
                           flex: 4,
                           child: Text(
-                            item['productName']?.toString() ?? 'بدون اسم',
-                            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                            isProductActive(item)
+                                ? item['productName']?.toString() ?? 'بدون اسم'
+                                : "${item['productName'] ?? 'بدون اسم'} (معطّل)",
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 18,
+                              color: isProductActive(item) ? null : Colors.black54,
+                            ),
                           ),
                         ),
                         Expanded(

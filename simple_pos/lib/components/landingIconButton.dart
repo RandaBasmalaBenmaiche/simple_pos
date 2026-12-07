@@ -41,7 +41,7 @@ class MyIconButton extends StatelessWidget {
           if (showText)
             Text(
               text,
-              style: TextStyle(fontSize: 30, fontWeight: FontWeight.bold),
+              style: const TextStyle(fontSize: 30, fontWeight: FontWeight.bold),
             ),
         ],
       ),

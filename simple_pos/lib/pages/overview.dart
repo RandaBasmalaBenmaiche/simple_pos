@@ -3,27 +3,26 @@ import 'package:flutter/material.dart';
 import 'package:simple_pos/components/scrollArrowButtons.dart';
 import 'package:simple_pos/components/myAppBar.dart';
 import 'package:simple_pos/components/product_matching_dialog.dart';
+import 'package:simple_pos/components/barcode_print.dart';
+import 'package:simple_pos/components/period_selector.dart';
+import 'package:simple_pos/components/product_selection_bar.dart';
 import 'package:simple_pos/services/local_database/model/tablestock.dart';
 import 'package:simple_pos/services/local_database/model/tablealiases.dart';
 import 'package:simple_pos/services/local_database/model/tablecustomers.dart';
-import 'package:simple_pos/services/local_database/model/tableinvoice.dart';
 import 'package:simple_pos/services/cubits/storeCubit.dart';
 import 'package:simple_pos/services/cubits/import_cubit.dart';
 import 'package:simple_pos/services/formatters/display_formatters.dart';
-import 'package:simple_pos/services/supabase/web_realtime_service.dart';
-import 'package:simple_pos/services/supabase/web_runtime.dart';
+import 'package:simple_pos/services/reports/sales_report.dart';
+import 'package:simple_pos/services/sync/sync_service.dart';
 import 'package:simple_pos/services/utils/sort_utils.dart';
 import 'package:simple_pos/styles/my_colors.dart';
-import 'package:simple_pos/services/gemini_service.dart';
+import 'package:simple_pos/services/gemini_service.dart' deferred as gemini;
+import 'package:simple_pos/services/pdf/pdf_documents.dart' deferred as pdf_documents;
+import 'package:simple_pos/services/utils/image_downscale.dart' deferred as image_downscale;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:intl/intl.dart';
-import 'package:pdf/pdf.dart';
-import 'package:pdf/widgets.dart' as pw;
-import 'package:printing/printing.dart';
 import 'package:flutter/services.dart';
-import 'package:arabic_reshaper/arabic_reshaper.dart';
-import 'package:bidi/bidi.dart' as bidi_lib;
 
 class POSPageOverview extends StatefulWidget {
   const POSPageOverview({Key? key}) : super(key: key);
@@ -35,20 +34,26 @@ class POSPageOverview extends StatefulWidget {
 class _POSPageOverviewState extends State<POSPageOverview> {
   List<Map<String, dynamic>> products = [];
   List<Map<String, dynamic>> allProducts = [];
+  /// Current outstanding debt of every customer of the store (not tied to
+  /// the selected period).
   double totalDebts = 0;
-  double totalProfit = 0;
   final ScrollController _scrollController = ScrollController();
   StreamSubscription<Set<String>>? _realtimeSub;
+  StreamSubscription<ImportState>? _importSub;
+
+  /// The period every figure of the page refers to (whole local days).
+  DateTimeRange _period = todayRange();
+
+  /// Report for [_reportKey] (store + period), reused across rebuilds.
+  Future<SalesReport>? _report;
+  String? _reportKey;
 
   TextEditingController searchController = TextEditingController();
   TextEditingController applyAllController = TextEditingController();
-  DateTime? startDate;
-  DateTime? endDate;
-  DateTime _selectedSalesDate = DateTime.now();
-  bool _showDailySales = false;
+  bool _showSalesReport = false;
   SortMode _sortMode = SortMode.latin;
   SortOrder _sortOrder = SortOrder.ascending;
-  Set<int> _selectedProductIds = {};
+  final Set<int> _selectedProductIds = {};
 
   @override
   void initState() {
@@ -57,22 +62,22 @@ class _POSPageOverviewState extends State<POSPageOverview> {
     _loadData(store);
     searchController.addListener(_onSearchChanged);
     _listenToImportStatus();
-    if (useSupabaseWeb) {
-      _realtimeSub = WebRealtimeService.instance.changes.listen((tables) {
-        if ((tables.contains('stock') ||
-                tables.contains('customers') ||
-                tables.contains('invoices')) &&
-            mounted) {
-          final currentStore =
-              BlocProvider.of<StoreCubit>(context, listen: false).state;
-          _loadData(currentStore);
-        }
-      });
-    }
+    _realtimeSub = SyncService.instance.changes.listen((tables) {
+      if ((tables.contains('stock') ||
+              tables.contains('customers') ||
+              tables.contains('invoices') ||
+              tables.contains('invoice_items') ||
+              tables.contains('debt_payments')) &&
+          mounted) {
+        final currentStore =
+            BlocProvider.of<StoreCubit>(context, listen: false).state;
+        _loadData(currentStore);
+      }
+    });
   }
 
   void _listenToImportStatus() {
-    context.read<ImportCubit>().stream.listen((state) {
+    _importSub = context.read<ImportCubit>().stream.listen((state) {
       if (state.status == ImportStatus.success && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -97,6 +102,7 @@ class _POSPageOverviewState extends State<POSPageOverview> {
   void dispose() {
     searchController.removeListener(_onSearchChanged);
     _realtimeSub?.cancel();
+    _importSub?.cancel();
     _scrollController.dispose();
     searchController.dispose();
     super.dispose();
@@ -129,24 +135,6 @@ class _POSPageOverviewState extends State<POSPageOverview> {
       };
     }).toList();
 
-    final invoiceTable = DInvoiceTable();
-    final invoices = await invoiceTable.getInvoices(store);
-
-    double profit = 0;
-    for (var invoice in invoices) {
-      if (invoice['profit'] != null && !isInvoiceVoided(invoice)) {
-        DateTime invoiceDate =
-            DateTime.tryParse(invoice['date'] ?? '') ?? DateTime.now();
-
-        if ((startDate == null ||
-                invoiceDate.isAfter(startDate!.subtract(const Duration(days: 1)))) &&
-            (endDate == null ||
-                invoiceDate.isBefore(endDate!.add(const Duration(days: 1))))) {
-          profit += double.tryParse(invoice['profit'].toString()) ?? 0;
-        }
-      }
-    }
-
     final customerTable = DCustomersTable();
     final customers = await customerTable.getCustomers(store);
 
@@ -159,8 +147,11 @@ class _POSPageOverviewState extends State<POSPageOverview> {
     setState(() {
       allProducts = loadedProducts;
       products = sortProducts(allProducts, _sortMode, order: _sortOrder);
-      totalProfit = profit;
+      // Forget checks on products that no longer exist in this store.
+      _selectedProductIds.retainAll(allProducts.map((p) => p['id'] as int));
       totalDebts = debts;
+      // Sales may have changed too: recompute the report on next build.
+      _report = null;
     });
   }
 
@@ -199,66 +190,23 @@ class _POSPageOverviewState extends State<POSPageOverview> {
     });
   }
 
-  Future<List<Map<String, dynamic>>> _getDailySalesData(DateTime date, int storeId) async {
-    final dateStr = DateFormat('yyyy-MM-dd').format(date);
-    final invoiceTable = DInvoiceTable();
-    final invoices = await invoiceTable.getInvoices(storeId);
-
-    final dailyInvoices = invoices.where((inv) {
-      if (isInvoiceVoided(inv)) return false;
-      final invoiceDate = DateTime.tryParse(inv['date']?.toString() ?? '');
-      if (invoiceDate == null) return false;
-      return DateFormat('yyyy-MM-dd').format(invoiceDate) == dateStr;
-    }).toList();
-    if (dailyInvoices.isEmpty) return [];
-
-    final itemTable = DInvoiceItemsTable();
-    Map<String, Map<String, dynamic>> aggregatedSales = {};
-
-    for (var invoice in dailyInvoices) {
-      final items = await itemTable.getItemsByInvoiceId(invoice['id'] as int);
-      for (var item in items) {
-        final code = item['productCodeBar'] as String;
-        final name = item['productName'] as String;
-        final price = double.tryParse(item['price']?.toString() ?? '0') ?? 0.0;
-        final qty = double.tryParse(item['quantity']?.toString() ?? '0') ?? 0.0;
-        final profit = double.tryParse(item['profit']?.toString() ?? '0') ?? 0.0;
-
-        if (aggregatedSales.containsKey(code)) {
-          aggregatedSales[code]!['quantity'] += qty;
-          aggregatedSales[code]!['totalProfit'] += profit;
-        } else {
-          aggregatedSales[code] = {
-            'name': name,
-            'unitPrice': price,
-            'quantity': qty,
-            'totalProfit': profit,
-          };
-        }
-      }
-    }
-
-    return aggregatedSales.values.map((sale) {
-      final totalQty = sale['quantity'] as double;
-      final totalProfit = sale['totalProfit'] as double;
-      return {
-        ...sale,
-        'profitPerUnit': totalQty > 0 ? totalProfit / totalQty : 0.0,
-      };
-    }).toList();
+  /// The report for [_period] in [storeId], computed once and reused until
+  /// the period, the store, or the data changes.
+  Future<SalesReport> _reportFor(int storeId) {
+    final key = '$storeId|${_period.start}|${_period.end}';
+    final cached = _report;
+    if (cached != null && _reportKey == key) return cached;
+    _reportKey = key;
+    return _report = SalesReportService.load(storeId, _period);
   }
 
-  String _fixArabic(String text) {
-    try {
-      final reshaped = ArabicReshaper().reshape(text);
-      final visualCodes = bidi_lib.logicalToVisual(reshaped);
-      return String.fromCharCodes(visualCodes);
-    } catch (e) {
-      return text;
-    }
+  void _setPeriod(DateTimeRange period) {
+    setState(() => _period = SalesReportService.wholeDays(period));
   }
+
 
   Color _getProductPastelColor(Map<String, dynamic> product) {
+    if (!isProductActive(product)) return Colors.grey.shade300;
     final stock = double.tryParse(product['productQuantity']?.toString() ?? '0') ?? 0;
     final minStock = double.tryParse(product['min_stock']?.toString() ?? '0') ?? 0;
 
@@ -282,13 +230,9 @@ class _POSPageOverviewState extends State<POSPageOverview> {
       return;
     }
 
-    final allProducts = await DStockTable().getProductsByStore(store);
-    for (var product in allProducts) {
-      await DStockTable().updateProductById(
-        id: product['id'] as int,
-        newMinStock: minStock,
-      );
-    }
+    // One transaction for every product (it used to be one write, sync and
+    // re-read per product).
+    await DStockTable().updateMinStockForStore(store, minStock);
 
     await _loadData(store);
     applyAllController.clear();
@@ -396,63 +340,26 @@ class _POSPageOverviewState extends State<POSPageOverview> {
     });
   }
 
-  Future<void> _printSelectedBarcodes() async {
-    if (_selectedProductIds.isEmpty) return;
-
-    final selected = allProducts.where((p) => _selectedProductIds.contains(p['id'] as int));
-    // EAN-13 needs 12 digits (checksum computed) or 13 digits; anything else
-    // would make the whole PDF fail to render, so skip it and say so.
-    final ean13Pattern = RegExp(r'^\d{12,13}$');
-    final selectedProducts = selected
-        .where((p) => ean13Pattern.hasMatch(p['productCodeBar']?.toString().trim() ?? ''))
-        .toList();
-    final skipped = selected.length - selectedProducts.length;
-
-    if (skipped > 0 && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('تم تجاهل $skipped منتج بدون باركود EAN-13 صالح')),
-      );
-    }
-    if (selectedProducts.isEmpty) return;
-
-    final fontData = await rootBundle.load("assets/fonts/NotoNaskhArabic-VariableFont_wght.ttf");
-    final ttf = pw.Font.ttf(fontData);
-
-    final pdf = pw.Document();
-    pdf.addPage(
-      pw.MultiPage(
-        textDirection: pw.TextDirection.ltr,
-        build: (pw.Context context) {
-          return [
-            pw.Wrap(
-              spacing: 20,
-              runSpacing: 20,
-              children: selectedProducts.map((product) {
-                final name = product['productName']?.toString() ?? 'منتج';
-                final code = product['productCodeBar']?.toString().trim() ?? '';
-                return pw.Column(
-                  children: [
-                    pw.Text(
-                      _fixArabic(name),
-                      style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold, font: ttf),
-                    ),
-                    pw.BarcodeWidget(
-                      barcode: pw.Barcode.ean13(),
-                      data: code.length == 13 ? code.substring(0, 12) : code,
-                      width: 100,
-                      height: 50,
-                    ),
-                    pw.Text(code, style: const pw.TextStyle(fontSize: 10)),
-                  ],
-                );
-              }).toList(),
-            ),
-          ];
-        },
-      ),
+  Future<void> _printSelectedBarcodes() {
+    return printBarcodesFor(
+      context,
+      allProducts.where((p) => _selectedProductIds.contains(p['id'] as int)),
     );
+  }
 
-    await Printing.layoutPdf(onLayout: (PdfPageFormat format) async => pdf.save());
+  Future<void> _setProductActive(int id, bool active) async {
+    await DStockTable().setActive(id, active);
+    await _loadData(_currentStore);
+  }
+
+  Future<void> _setSelectedActive(bool active) async {
+    final changed =
+        await DStockTable().setActiveForMany(_selectedProductIds.toSet(), active);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(active ? 'تم تفعيل $changed منتج' : 'تم تعطيل $changed منتج'),
+    ));
+    await _loadData(_currentStore);
   }
 
   Future<void> _exportLowStockPdf(int store) async {
@@ -497,10 +404,10 @@ class _POSPageOverviewState extends State<POSPageOverview> {
 
     if (selection == null) return;
 
-    final allProducts = await DStockTable().getProductsByStore(store);
-    final filtered = allProducts.where((dynamic itemObj) {
-      final item = itemObj as Map<String, dynamic>;
-
+    // The page already holds this store's products; no need to read them
+    // again. Disabled products are not restocked, so they never appear here.
+    final filtered = allProducts.where((item) {
+      if (!isProductActive(item)) return false;
       final stockStr = item['productQuantity']?.toString() ?? '0';
       final minStockStr = item['min_stock']?.toString() ?? '0';
 
@@ -526,44 +433,17 @@ class _POSPageOverviewState extends State<POSPageOverview> {
       return;
     }
 
-    final fontData = await rootBundle.load("assets/fonts/NotoNaskhArabic-VariableFont_wght.ttf");
-    final ttf = pw.Font.ttf(fontData);
-
-    final pdf = pw.Document();
-    pdf.addPage(
-      pw.MultiPage(
-        textDirection: pw.TextDirection.ltr,
-        build: (pw.Context context) {
-          return [
-            pw.Text(
-              _fixArabic(selection == 'low' ? options['low']! : (selection == 'out' ? options['out']! : options['yellow']!)),
-              style: pw.TextStyle(fontSize: 24, fontWeight: pw.FontWeight.bold, font: ttf),
-              textAlign: pw.TextAlign.right,
-            ),
-            pw.SizedBox(height: 20),
-            pw.TableHelper.fromTextArray(
-              headers: [
-                _fixArabic("المخزون الحالي"),
-                _fixArabic("اسم المنتج"),
-              ],
-              data: filtered.map((item) {
-                final product = item as Map<String, dynamic>;
-                return [
-                  product['productQuantity']?.toString() ?? '0',
-                  _fixArabic(product['productName']?.toString() ?? ''),
-                ];
-              }).toList(),
-              headerStyle: pw.TextStyle(font: ttf, fontWeight: pw.FontWeight.bold),
-              cellStyle: pw.TextStyle(font: ttf),
-              cellAlignment: pw.Alignment.centerRight,
-              border: pw.TableBorder.all(width: 0.5),
-            ),
-          ];
-        },
-      ),
+    await pdf_documents.loadLibrary();
+    await pdf_documents.printStockReport(
+      title: options[selection]!,
+      rows: [
+        for (final product in filtered)
+          (
+            name: product['productName']?.toString() ?? '',
+            quantity: product['productQuantity']?.toString() ?? '0',
+          ),
+      ],
     );
-
-    await Printing.layoutPdf(onLayout: (PdfPageFormat format) async => pdf.save());
   }
 
   Future<void> _editProductDetails(Map<String, dynamic> product) async {
@@ -611,40 +491,9 @@ class _POSPageOverviewState extends State<POSPageOverview> {
                 return;
               }
 
-              final pdf = pw.Document();
-
-              pdf.addPage(
-                pw.MultiPage(
-                  build: (pw.Context context) {
-                    return [
-                      pw.Wrap(
-                        spacing: 20,
-                        runSpacing: 20,
-                        children: List.generate(
-                          count,
-                          (index) => pw.Column(
-                            children: [
-                              pw.Text(productName,
-                                  style: pw.TextStyle(
-                                      fontSize: 12, fontWeight: pw.FontWeight.bold)),
-                              pw.BarcodeWidget(
-                                barcode: pw.Barcode.ean13(),
-                                data: code.length == 13 ? code.substring(0, 12) : code,
-                                width: 100,
-                                height: 50,
-                              ),
-                              pw.Text(code, style: const pw.TextStyle(fontSize: 10)),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ];
-                  },
-                ),
-              );
-
-              await Printing.layoutPdf(
-                onLayout: (PdfPageFormat format) async => pdf.save(),
+              await pdf_documents.loadLibrary();
+              await pdf_documents.printBarcodeLabels(
+                List.filled(count, (name: productName, code: code)),
               );
             }
 
@@ -868,7 +717,8 @@ class _POSPageOverviewState extends State<POSPageOverview> {
       return;
     }
 
-    final bytes = result.files.single.bytes!;
+    final picked = result.files.single;
+    final bytes = picked.bytes!;
 
     try {
       showDialog(
@@ -886,7 +736,15 @@ class _POSPageOverviewState extends State<POSPageOverview> {
         ),
       );
 
-      final extracted = await GeminiService.instance.extractProductsFromImage(bytes);
+      await Future.wait([gemini.loadLibrary(), image_downscale.loadLibrary()]);
+      final upload = await image_downscale.downscaleForUpload(
+        bytes,
+        originalMimeType: image_downscale.mimeTypeForExtension(picked.extension),
+      );
+      final extracted = await gemini.GeminiService.instance.extractProductsFromImage(
+        upload.bytes,
+        mimeType: upload.mimeType,
+      );
       if (context.mounted) Navigator.pop(context);
 
       if (extracted.isEmpty) {
@@ -924,44 +782,262 @@ class _POSPageOverviewState extends State<POSPageOverview> {
     }
   }
 
-  Future<void> _pickStartDate() async {
-    DateTime? picked = await showDatePicker(
-      context: context,
-      initialDate: startDate ?? DateTime.now(),
-      firstDate: DateTime(2000),
-      lastDate: DateTime.now(),
+
+
+  // ---------------------------------------------------------------------------
+  // Layout. The wide (sidebar) and narrow (stacked) layouts are built from
+  // these shared sections. They used to be two separately maintained copies,
+  // and the narrow one had no way to open the daily sales view.
+  // ---------------------------------------------------------------------------
+
+  int get _currentStore => BlocProvider.of<StoreCubit>(context, listen: false).state;
+
+  Widget _buildSearchField(BuildContext context) {
+    return TextField(
+      controller: searchController,
+      decoration: InputDecoration(
+        hintText: "ابحث بالمنتج أو الكود",
+        filled: true,
+        fillColor: MyColors.secondColor(context),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: BorderSide.none,
+        ),
+        prefixIcon: Icon(Icons.search, color: MyColors.mainColor(context)),
+      ),
     );
-    if (picked != null) {
-      setState(() {
-        startDate = picked;
-      });
-      final store = BlocProvider.of<StoreCubit>(context, listen: false).state;
-      _loadData(store);
-    }
   }
 
-  Future<void> _pickEndDate() async {
-    DateTime? picked = await showDatePicker(
-      context: context,
-      initialDate: endDate ?? DateTime.now(),
-      firstDate: DateTime(2000),
-      lastDate: DateTime.now(),
+  /// The period's figures, plus the current outstanding debt.
+  Widget _buildTotalsRow() {
+    return FutureBuilder<SalesReport>(
+      future: _reportFor(_currentStore),
+      builder: (context, snapshot) {
+        final report = snapshot.hasError ? null : snapshot.data;
+        return Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          alignment: WrapAlignment.center,
+          children: [
+            _buildTotalCard("رقم الأعمال", report?.revenue,
+                icon: Icons.point_of_sale, color: Colors.blue),
+            _buildTotalCard("الربح الصافي", report?.profit,
+                icon: Icons.trending_up, color: Colors.green),
+            _buildTotalCard("الديون الجديدة", report?.newDebt,
+                icon: Icons.person_add_alt_1, color: Colors.orange),
+            _buildTotalCard("المدفوعات المستلمة", report?.debtPaid,
+                icon: Icons.payments, color: Colors.teal),
+            _buildTotalCard("إجمالي الديون الحالية", totalDebts,
+                icon: Icons.account_balance_wallet,
+                color: Colors.red,
+                hint: "كل الزبائن، الآن"),
+          ],
+        );
+      },
     );
-    if (picked != null) {
-      setState(() {
-        endDate = picked;
-      });
-      final store = BlocProvider.of<StoreCubit>(context, listen: false).state;
-      _loadData(store);
+  }
+
+  /// The period picker, framed (used in the narrow layout).
+  Widget _buildPeriodCard() {
+    return Container(
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: Colors.grey[100],
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.black12),
+      ),
+      child: PeriodSelector(period: _period, onChanged: _setPeriod),
+    );
+  }
+
+  /// Scroll arrows, selection bar and the product list (fills the rest of
+  /// the column).
+  List<Widget> _buildProductListSection() {
+    return [
+      ScrollArrowButtons(
+        onScrollUp: () => _scrollBy(-220),
+        onScrollDown: () => _scrollBy(220),
+      ),
+      const SizedBox(height: 10),
+      _buildSelectionBar(),
+      Expanded(
+        child: ListView.builder(
+          controller: _scrollController,
+          itemCount: products.length,
+          itemBuilder: (context, index) => _buildProductCard(products[index]),
+        ),
+      ),
+    ];
+  }
+
+  Widget _buildSortButtons(BuildContext context, {required bool wide}) {
+    final style = wide
+        ? null
+        : ElevatedButton.styleFrom(
+            backgroundColor: MyColors.mainColor(context),
+            foregroundColor: Colors.white,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+          );
+    final textStyle = wide
+        ? const TextStyle(fontSize: 12)
+        : const TextStyle(fontWeight: FontWeight.bold);
+
+    final modeButton = ElevatedButton.icon(
+      onPressed: _toggleSortMode,
+      icon: Icon(
+        _sortMode == SortMode.latin ? Icons.sort : Icons.sort_outlined,
+        size: wide ? 18 : null,
+      ),
+      label: Text(
+        wide
+            ? (_sortMode == SortMode.latin ? "A-Z" : "عربي")
+            : (_sortMode == SortMode.latin ? "A-Z ↔️ العربية" : "العربية ↔️ A-Z"),
+        style: textStyle,
+      ),
+      style: style,
+    );
+    final orderButton = ElevatedButton.icon(
+      onPressed: _toggleSortOrder,
+      icon: Icon(
+        _sortOrder == SortOrder.ascending ? Icons.arrow_upward : Icons.arrow_downward,
+        size: wide ? 18 : null,
+      ),
+      label: Text(
+        wide
+            ? (_sortOrder == SortOrder.ascending ? "تصاعدي" : "تنازلي")
+            : (_sortOrder == SortOrder.ascending ? "تصاعدي ↑" : "تنازلي ↓"),
+        style: textStyle,
+      ),
+      style: style,
+    );
+
+    if (wide) {
+      return Row(
+        children: [
+          Expanded(child: modeButton),
+          const SizedBox(width: 10),
+          Expanded(child: orderButton),
+        ],
+      );
     }
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [modeButton, const SizedBox(width: 10), orderButton],
+    );
+  }
+
+  /// Min-stock for all, low-stock PDF, AI image import, saved names and the
+  /// daily sales view.
+  Widget _buildStockActions(BuildContext context, {required bool wide}) {
+    final double? iconSize = wide ? 18 : null;
+
+    Widget fullWidth(Widget child) => SizedBox(width: double.infinity, child: child);
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: wide ? Colors.white : Colors.grey[100],
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.black12),
+      ),
+      child: Column(
+        children: [
+          if (wide) ...[
+            TextField(
+              controller: applyAllController,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(
+                labelText: "الحد الأدنى للكل",
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 10),
+            fullWidth(
+              ElevatedButton(
+                onPressed: () => _applyAllMinStock(_currentStore),
+                child: const Text("تطبيق على الكل"),
+              ),
+            ),
+          ] else
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: applyAllController,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: "الحد الأدنى للكل",
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                ElevatedButton(
+                  onPressed: () => _applyAllMinStock(_currentStore),
+                  child: const Text("تطبيق"),
+                ),
+              ],
+            ),
+          const SizedBox(height: 10),
+          fullWidth(
+            ElevatedButton.icon(
+              onPressed: () => _exportLowStockPdf(_currentStore),
+              icon: Icon(Icons.picture_as_pdf, size: iconSize),
+              label: Text(wide ? "تصدير PDF" : "تصدير تقرير المخزون"),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.redAccent,
+                foregroundColor: Colors.white,
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          fullWidth(
+            ElevatedButton.icon(
+              onPressed: () => _addProductFromImage(),
+              icon: Icon(Icons.image_search, size: iconSize),
+              label: const Text("اضف منتجات من صورة"),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: MyColors.mainColor(context),
+                foregroundColor: Colors.white,
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          fullWidth(
+            OutlinedButton.icon(
+              onPressed: _showSavedAliasesDialog,
+              icon: Icon(Icons.link, size: iconSize),
+              label: const Text("الأسماء المحفوظة"),
+            ),
+          ),
+          const SizedBox(height: 10),
+          fullWidth(
+            ElevatedButton.icon(
+              onPressed: () => setState(() => _showSalesReport = true),
+              icon: Icon(Icons.analytics, size: iconSize),
+              label: const Text("تقرير المبيعات"),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.indigo,
+                foregroundColor: Colors.white,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _buildSidebar(BuildContext context) {
     return Container(
       width: 300,
-      padding: const EdgeInsets.all(16.0),
       color: Colors.grey[50],
-      child: Column(
+      // Scrolls when the window is too short to show every control.
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(16.0),
+        child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const Text(
@@ -969,339 +1045,276 @@ class _POSPageOverviewState extends State<POSPageOverview> {
             style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
           ),
           const SizedBox(height: 20),
-          const Text("تصفية حسب التاريخ", style: TextStyle(fontWeight: FontWeight.bold)),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: ElevatedButton(
-                  onPressed: _pickStartDate,
-                  child: Text(
-                    startDate != null
-                        ? DateFormat('yyyy-MM-dd').format(startDate!)
-                        : "البداية",
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: ElevatedButton(
-                  onPressed: _pickEndDate,
-                  child: Text(
-                    endDate != null
-                        ? DateFormat('yyyy-MM-dd').format(endDate!)
-                        : "النهاية",
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                ),
-              ),
-            ],
-          ),
+          const Text("الفترة", style: TextStyle(fontWeight: FontWeight.bold)),
+          const SizedBox(height: 6),
+          PeriodSelector(period: _period, onChanged: _setPeriod),
           const SizedBox(height: 20),
           const Text("ترتيب المنتجات", style: TextStyle(fontWeight: FontWeight.bold)),
           const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: ElevatedButton.icon(
-                  onPressed: _toggleSortMode,
-                  icon: Icon(_sortMode == SortMode.latin ? Icons.sort : Icons.sort_outlined, size: 18),
-                  label: Text(
-                    _sortMode == SortMode.latin ? "A-Z" : "عربي",
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: ElevatedButton.icon(
-                  onPressed: _toggleSortOrder,
-                  icon: Icon(_sortOrder == SortOrder.ascending ? Icons.arrow_upward : Icons.arrow_downward, size: 18),
-                  label: Text(
-                    _sortOrder == SortOrder.ascending ? "تصاعدي" : "تنازلي",
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                ),
-              ),
-            ],
-          ),
+          _buildSortButtons(context, wide: true),
           const SizedBox(height: 20),
           const Text("إدارة المخزون", style: TextStyle(fontWeight: FontWeight.bold)),
           const SizedBox(height: 10),
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: Colors.black12),
-            ),
-            child: Column(
-              children: [
-                TextField(
-                  controller: applyAllController,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: "الحد الأدنى للكل",
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                SizedBox(
-                  width: double.infinity,
-                  child: ElevatedButton(
-                    onPressed: () {
-                      final store = BlocProvider.of<StoreCubit>(context, listen: false).state;
-                      _applyAllMinStock(store);
-                    },
-                    child: const Text("تطبيق على الكل"),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                SizedBox(
-                  width: double.infinity,
-                  child: ElevatedButton.icon(
-                    onPressed: () {
-                      final store = BlocProvider.of<StoreCubit>(context, listen: false).state;
-                      _exportLowStockPdf(store);
-                    },
-                    icon: const Icon(Icons.picture_as_pdf, size: 18),
-                    label: const Text("تصدير PDF"),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Colors.redAccent,
-                      foregroundColor: Colors.white,
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                  SizedBox(
-                    width: double.infinity,
-                    child: ElevatedButton.icon(
-                      onPressed: () => _addProductFromImage(),
-                      icon: const Icon(Icons.image_search, size: 18),
-                      label: const Text("اضف منتجات من صورة"),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: MyColors.mainColor(context),
-                        foregroundColor: Colors.white,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton.icon(
-                      onPressed: _showSavedAliasesDialog,
-                      icon: const Icon(Icons.link, size: 18),
-                      label: const Text("الأسماء المحفوظة"),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    width: double.infinity,
-                    child: ElevatedButton.icon(
-                      onPressed: () {
-                        setState(() {
-                          _showDailySales = true;
-                        });
-                      },
-                      icon: const Icon(Icons.analytics, size: 18),
-                      label: const Text("المبيعات اليومية"),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.indigo,
-                        foregroundColor: Colors.white,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
+          _buildStockActions(context, wide: true),
+        ],
         ),
-      );
-    
+      ),
+    );
   }
 
-  Widget _buildDailySalesView(BuildContext context) {
-    final store = BlocProvider.of<StoreCubit>(context, listen: false).state;
-
-    return Padding(
-      padding: const EdgeInsets.all(16.0),
-      child: Column(
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              ElevatedButton.icon(
-                onPressed: () {
-                  setState(() {
-                    _showDailySales = false;
-                  });
-                },
-                icon: const Icon(Icons.arrow_forward),
-                label: const Text("العودة"),
-              ),
-              Text(
-                DateFormat('yyyy-MM-dd').format(_selectedSalesDate),
-                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-              ),
-              Row(
-                children: [
-                  IconButton(
-                    icon: const Icon(Icons.chevron_left),
-                    onPressed: () {
-                      setState(() {
-                        _selectedSalesDate = _selectedSalesDate.subtract(const Duration(days: 1));
-                      });
-                    },
+  /// Sales report for [_period]: totals, a per-day table when the period is
+  /// longer than one day, and sales per product.
+  Widget _buildSalesReportView(BuildContext context) {
+    return FutureBuilder<SalesReport>(
+      future: _reportFor(_currentStore),
+      builder: (context, snapshot) {
+        final report = snapshot.hasError ? null : snapshot.data;
+        return ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            Row(
+              children: [
+                ElevatedButton.icon(
+                  onPressed: () => setState(() => _showSalesReport = false),
+                  icon: const Icon(Icons.arrow_forward),
+                  label: const Text("العودة"),
+                ),
+                const SizedBox(width: 12),
+                const Expanded(
+                  child: Text(
+                    "تقرير المبيعات",
+                    style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
                   ),
-                  IconButton(
-                    icon: const Icon(Icons.chevron_right),
-                    onPressed: () {
-                      setState(() {
-                        _selectedSalesDate = _selectedSalesDate.add(const Duration(days: 1));
-                      });
-                    },
-                  ),
-                ],
-              ),
-            ],
-          ),
-          const SizedBox(height: 20),
-          Expanded(
-            child: FutureBuilder<List<Map<String, dynamic>>>(
-              future: _getDailySalesData(_selectedSalesDate, store),
-              builder: (context, snapshot) {
-                if (snapshot.connectionState == ConnectionState.waiting) {
-                  return const Center(child: CircularProgressIndicator());
-                }
-                if (snapshot.hasError) {
-                  return Center(child: Text("حدث خطأ: ${snapshot.error}"));
-                }
-                final salesData = snapshot.data ?? [];
-                if (salesData.isEmpty) {
-                  return const Center(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(Icons.info_outline, size: 48, color: Colors.grey),
-                        SizedBox(height: 16),
-                        Text("لا توجد مبيعات لهذا اليوم", style: TextStyle(fontSize: 16, color: Colors.grey)),
-                      ],
-                    ),
-                  );
-                }
-
-                double totalDailyProfit = 0;
-                for (var sale in salesData) {
-                  totalDailyProfit += (sale['totalProfit'] as double);
-                }
-
-                return Column(
-                  children: [
-                    Expanded(
-                      child: SingleChildScrollView(
-                        scrollDirection: Axis.vertical,
-                        child: DataTable(
-                          columnSpacing: 20,
-                          columns: const [
-                            DataColumn(label: Text("المنتج")),
-                            DataColumn(label: Text("السعر")),
-                            DataColumn(label: Text("ربح الوحدة")),
-                            DataColumn(label: Text("الكمية")),
-                            DataColumn(label: Text("إجمالي الربح")),
-                          ],
-                          rows: salesData.map((sale) {
-                            return DataRow(cells: [
-                              DataCell(Text(sale['name'] as String)),
-                              DataCell(Text(DisplayFormatters.price(sale['unitPrice']))),
-                              DataCell(Text(DisplayFormatters.price(sale['profitPerUnit']))),
-                              DataCell(Text(DisplayFormatters.quantity(sale['quantity']))),
-                              DataCell(Text(DisplayFormatters.price(sale['totalProfit']))),
-                            ]);
-                          }).toList(),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 20),
-                    Container(
-                      padding: const EdgeInsets.all(16),
-                      decoration: BoxDecoration(
-                        color: MyColors.secondColor(context),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          const Text("إجمالي ربح اليوم:", style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-                          Text(
-                            "${DisplayFormatters.price(totalDailyProfit)} دج",
-                            style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.green),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                );
-              },
+                ),
+              ],
             ),
+            const SizedBox(height: 12),
+            _buildPeriodCard(),
+            const SizedBox(height: 16),
+            if (snapshot.hasError)
+              Center(child: Text("حدث خطأ: ${snapshot.error}"))
+            else if (report == null)
+              const Center(
+                child: Padding(
+                  padding: EdgeInsets.all(32),
+                  child: CircularProgressIndicator(),
+                ),
+              )
+            else ...[
+              _buildReportSummary(report),
+              if (!report.isSingleDay) ...[
+                const SizedBox(height: 20),
+                _buildReportSectionTitle("حسب اليوم"),
+                _buildDaysTable(report),
+              ],
+              const SizedBox(height: 20),
+              _buildReportSectionTitle("حسب المنتج"),
+              if (report.products.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Column(
+                    children: [
+                      Icon(Icons.info_outline, size: 48, color: Colors.grey),
+                      SizedBox(height: 12),
+                      Text(
+                        "لا توجد مبيعات في هذه الفترة",
+                        style: TextStyle(fontSize: 16, color: Colors.grey),
+                      ),
+                    ],
+                  ),
+                )
+              else
+                _buildProductsSalesTable(report),
+            ],
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildReportSummary(SalesReport report) {
+    final margin = report.revenue > 0 ? report.profit / report.revenue * 100 : 0.0;
+    return Wrap(
+      spacing: 10,
+      runSpacing: 10,
+      alignment: WrapAlignment.center,
+      children: [
+        _buildTotalCard("رقم الأعمال", report.revenue,
+            icon: Icons.point_of_sale, color: Colors.blue),
+        _buildTotalCard("الربح الصافي", report.profit,
+            icon: Icons.trending_up,
+            color: Colors.green,
+            hint: "الهامش ${margin.toStringAsFixed(1)}%"),
+        _buildTotalCard("عدد الفواتير", report.invoiceCount.toDouble(),
+            icon: Icons.receipt_long, color: Colors.indigo, isCount: true),
+        _buildTotalCard("الديون الجديدة", report.newDebt,
+            icon: Icons.person_add_alt_1, color: Colors.orange),
+        _buildTotalCard("المدفوعات المستلمة", report.debtPaid,
+            icon: Icons.payments, color: Colors.teal),
+      ],
+    );
+  }
+
+  Widget _buildReportSectionTitle(String title) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Text(
+        title,
+        style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+      ),
+    );
+  }
+
+  /// Tables scroll sideways on narrow screens instead of overflowing.
+  Widget _scrollableTable(DataTable table) {
+    return Container(
+      decoration: BoxDecoration(
+        border: Border.all(color: Colors.black12),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: table,
+      ),
+    );
+  }
+
+  static const List<String> _arabicWeekdays = [
+    'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت', 'الأحد',
+  ];
+
+  Widget _buildDaysTable(SalesReport report) {
+    const bold = TextStyle(fontWeight: FontWeight.bold);
+    String money(double v) => DisplayFormatters.price(v);
+    return _scrollableTable(
+      DataTable(
+        columnSpacing: 24,
+        columns: const [
+          DataColumn(label: Text("التاريخ")),
+          DataColumn(label: Text("الفواتير"), numeric: true),
+          DataColumn(label: Text("رقم الأعمال"), numeric: true),
+          DataColumn(label: Text("الربح"), numeric: true),
+          DataColumn(label: Text("ديون جديدة"), numeric: true),
+          DataColumn(label: Text("مدفوعات"), numeric: true),
+        ],
+        rows: [
+          for (final day in report.days)
+            DataRow(cells: [
+              DataCell(Text(
+                  '${DateFormat('yyyy-MM-dd').format(day.date)} ${_arabicWeekdays[day.date.weekday - 1]}')),
+              DataCell(Text('${day.invoiceCount}')),
+              DataCell(Text(money(day.revenue))),
+              DataCell(Text(money(day.profit))),
+              DataCell(Text(money(day.newDebt))),
+              DataCell(Text(money(day.debtPaid))),
+            ]),
+          DataRow(
+            color: WidgetStatePropertyAll(MyColors.secondColor(context)),
+            cells: [
+              const DataCell(Text("المجموع", style: bold)),
+              DataCell(Text('${report.invoiceCount}', style: bold)),
+              DataCell(Text(money(report.revenue), style: bold)),
+              DataCell(Text(money(report.profit), style: bold)),
+              DataCell(Text(money(report.newDebt), style: bold)),
+              DataCell(Text(money(report.debtPaid), style: bold)),
+            ],
           ),
         ],
       ),
     );
   }
 
+  Widget _buildProductsSalesTable(SalesReport report) {
+    return _scrollableTable(
+      DataTable(
+        columnSpacing: 24,
+        columns: const [
+          DataColumn(label: Text("المنتج")),
+          DataColumn(label: Text("الكمية"), numeric: true),
+          DataColumn(label: Text("رقم الأعمال"), numeric: true),
+          DataColumn(label: Text("الربح"), numeric: true),
+        ],
+        rows: [
+          for (final product in report.products)
+            DataRow(cells: [
+              DataCell(Text(product.name)),
+              DataCell(Text(DisplayFormatters.quantity(product.quantity.round()))),
+              DataCell(Text(DisplayFormatters.price(product.revenue))),
+              DataCell(Text(DisplayFormatters.price(product.profit))),
+            ]),
+        ],
+      ),
+    );
+  }
+
+  /// Wide layout: everything right of the sidebar.
   Widget _buildMainContent(BuildContext context) {
-    if (_showDailySales) {
-      return _buildDailySalesView(context);
+    if (_showSalesReport) {
+      return _buildSalesReportView(context);
     }
 
     return Padding(
       padding: const EdgeInsets.all(16.0),
       child: Column(
         children: [
-          TextField(
-            controller: searchController,
-            decoration: InputDecoration(
-              hintText: "ابحث بالمنتج أو الكود",
-              filled: true,
-              fillColor: MyColors.secondColor(context),
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(12),
-                borderSide: BorderSide.none,
-              ),
-              prefixIcon: Icon(Icons.search, color: MyColors.mainColor(context)),
-            ),
-          ),
+          _buildSearchField(context),
           const SizedBox(height: 16),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-            children: [
-              _buildTotalCard("مجموع الديون", totalDebts),
-              _buildTotalCard("الربح الكلي", totalProfit),
-            ],
-          ),
+          _buildTotalsRow(),
           const SizedBox(height: 20),
-          ScrollArrowButtons(
-            onScrollUp: () => _scrollBy(-220),
-            onScrollDown: () => _scrollBy(220),
-          ),
-          const SizedBox(height: 10),
-          _buildSelectionBar(),
-          Expanded(
-            child: ListView.builder(
-              controller: _scrollController,
-              itemCount: products.length,
-              itemBuilder: (context, index) => _buildProductCard(products[index]),
-            ),
-          ),
+          ..._buildProductListSection(),
         ],
       ),
     );
   }
 
-  /// One product row, shared by the wide and narrow layouts.
-  /// Long-press (touch) or right-click (mouse) selects it for batch barcode
-  /// printing; while a selection exists, a plain tap toggles selection too.
+  /// Narrow layout: one scrolling list, the controls first and the products
+  /// after them (stacking the controls above a fixed-height list left no
+  /// room for the products on a phone).
+  Widget _buildNarrowLayout(BuildContext context) {
+    if (_showSalesReport) {
+      return _buildSalesReportView(context);
+    }
+
+    final header = <Widget>[
+      _buildSearchField(context),
+      const SizedBox(height: 16),
+      _buildPeriodCard(),
+      const SizedBox(height: 16),
+      _buildTotalsRow(),
+      const SizedBox(height: 16),
+      _buildSortButtons(context, wide: false),
+      const SizedBox(height: 16),
+      _buildStockActions(context, wide: false),
+      const SizedBox(height: 16),
+      _buildSelectionBar(),
+    ];
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+          child: ScrollArrowButtons(
+            onScrollUp: () => _scrollBy(-220),
+            onScrollDown: () => _scrollBy(220),
+          ),
+        ),
+        Expanded(
+          child: ListView.builder(
+            controller: _scrollController,
+            padding: const EdgeInsets.all(16),
+            itemCount: header.length + products.length,
+            itemBuilder: (context, index) => index < header.length
+                ? header[index]
+                : _buildProductCard(products[index - header.length]),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// One product row, shared by the wide and narrow layouts. The checkbox
+  /// selects it for batch barcode printing (long-press or right-click do
+  /// too); the switch enables/disables it; a tap opens the edit dialog.
   Widget _buildProductCard(Map<String, dynamic> product) {
     final name = (product['productName'] ?? 'غير محدد').toString();
     final code = (product['productCodeBar'] ?? '-').toString();
@@ -1311,87 +1324,84 @@ class _POSPageOverviewState extends State<POSPageOverview> {
 
     final productId = product['id'] as int;
     final isSelected = _selectedProductIds.contains(productId);
-    final selecting = _selectedProductIds.isNotEmpty;
+    final active = isProductActive(product);
+    final compact = MediaQuery.of(context).size.width < 600;
 
-    return InkWell(
+    final activeSwitch = Tooltip(
+      message: active
+          ? "مفعّل: يظهر في تقارير المخزون المنخفض"
+          : "معطّل: لا يظهر في تقارير المخزون المنخفض",
+      child: Switch(
+        value: active,
+        onChanged: (value) => _setProductActive(productId, value),
+      ),
+    );
+
+    return Opacity(
       key: ValueKey(productId),
-      onSecondaryTap: () => _toggleProductSelection(productId),
-      child: Card(
-        margin: const EdgeInsets.symmetric(vertical: 6),
-        color: _getProductPastelColor(product),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: isSelected
-              ? const BorderSide(color: Colors.blue, width: 3)
-              : BorderSide.none,
-        ),
-        child: ListTile(
-          onTap: selecting
-              ? () => _toggleProductSelection(productId)
-              : () => _editProductDetails(product),
-          onLongPress: () => _toggleProductSelection(productId),
-          leading: selecting
-              ? Icon(
-                  isSelected ? Icons.check_circle : Icons.radio_button_unchecked,
-                  color: isSelected ? Colors.blue : Colors.black38,
-                )
-              : null,
-          title: Text(name),
-          subtitle: Text(
-            "الكود: $code - الكمية: ${DisplayFormatters.quantity(quantity)}",
+      opacity: active ? 1 : 0.6,
+      child: InkWell(
+        onSecondaryTap: () => _toggleProductSelection(productId),
+        child: Card(
+          margin: const EdgeInsets.symmetric(vertical: 6),
+          color: _getProductPastelColor(product),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: isSelected
+                ? const BorderSide(color: Colors.blue, width: 3)
+                : BorderSide.none,
           ),
-          trailing: SizedBox(
-            width: 140,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Text("سعر البيع: $price دج"),
-                Text("سعر الشراء: $buyingPrice دج"),
-              ],
+          child: ListTile(
+            onTap: () => _editProductDetails(product),
+            onLongPress: () => _toggleProductSelection(productId),
+            leading: Tooltip(
+              message: "تحديد لطباعة الباركود",
+              child: Checkbox(
+                value: isSelected,
+                onChanged: (_) => _toggleProductSelection(productId),
+              ),
             ),
+            title: Text(active ? name : "$name (معطّل)"),
+            subtitle: Text(
+              compact
+                  ? "الكود: $code - الكمية: ${DisplayFormatters.quantity(quantity)}\n"
+                      "البيع: $price دج - الشراء: $buyingPrice دج"
+                  : "الكود: $code - الكمية: ${DisplayFormatters.quantity(quantity)}",
+            ),
+            isThreeLine: compact,
+            trailing: compact
+                ? activeSwitch
+                : SizedBox(
+                    width: 210,
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Text("سعر البيع: $price دج"),
+                              Text("سعر الشراء: $buyingPrice دج"),
+                            ],
+                          ),
+                        ),
+                        activeSwitch,
+                      ],
+                    ),
+                  ),
           ),
         ),
       ),
     );
   }
 
-  /// Shown above the product list only while products are selected.
+  /// Shown above the product list only while products are checked.
   Widget _buildSelectionBar() {
-    if (_selectedProductIds.isEmpty) return const SizedBox.shrink();
-
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      decoration: BoxDecoration(
-        color: Colors.blue.shade50,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.blue),
-      ),
-      child: Row(
-        children: [
-          Text(
-            "${_selectedProductIds.length} محدد",
-            style: const TextStyle(fontWeight: FontWeight.bold),
-          ),
-          const Spacer(),
-          TextButton.icon(
-            onPressed: () => setState(_selectedProductIds.clear),
-            icon: const Icon(Icons.close),
-            label: const Text("إلغاء التحديد"),
-          ),
-          const SizedBox(width: 8),
-          ElevatedButton.icon(
-            onPressed: _printSelectedBarcodes,
-            icon: const Icon(Icons.qr_code_2),
-            label: const Text("طباعة الباركود"),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.blue,
-              foregroundColor: Colors.white,
-            ),
-          ),
-        ],
-      ),
+    return ProductSelectionBar(
+      count: _selectedProductIds.length,
+      onClear: () => setState(_selectedProductIds.clear),
+      onPrintBarcodes: _printSelectedBarcodes,
+      onSetActive: _setSelectedActive,
     );
   }
 
@@ -1408,200 +1418,52 @@ class _POSPageOverviewState extends State<POSPageOverview> {
                 Expanded(child: _buildMainContent(context)),
               ],
             )
-          : Padding(
-              padding: const EdgeInsets.all(16.0),
-              child: Column(
-                children: [
-                  TextField(
-                    controller: searchController,
-                    decoration: InputDecoration(
-                      hintText: "ابحث بالمنتج أو الكود",
-                      filled: true,
-                      fillColor: MyColors.secondColor(context),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide.none,
-                      ),
-                      prefixIcon: Icon(Icons.search, color: MyColors.mainColor(context)),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                    children: [
-                      ElevatedButton(
-                        onPressed: _pickStartDate,
-                        child: Text(
-                          startDate != null
-                              ? "من: ${DateFormat('yyyy-MM-dd').format(startDate!)}"
-                              : "اختر تاريخ البداية",
-                        ),
-                      ),
-                      ElevatedButton(
-                        onPressed: _pickEndDate,
-                        child: Text(
-                          endDate != null
-                              ? "إلى: ${DateFormat('yyyy-MM-dd').format(endDate!)}"
-                              : "اختر تاريخ النهاية",
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 16),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      ElevatedButton.icon(
-                        onPressed: _toggleSortMode,
-                        icon: Icon(_sortMode == SortMode.latin ? Icons.sort : Icons.sort_outlined),
-                        label: Text(
-                          _sortMode == SortMode.latin ? "A-Z ↔️ العربية" : "العربية ↔️ A-Z",
-                          style: const TextStyle(fontWeight: FontWeight.bold),
-                        ),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: MyColors.mainColor(context),
-                          foregroundColor: Colors.white,
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      ElevatedButton.icon(
-                        onPressed: _toggleSortOrder,
-                        icon: Icon(_sortOrder == SortOrder.ascending ? Icons.arrow_upward : Icons.arrow_downward),
-                        label: Text(
-                          _sortOrder == SortOrder.ascending ? "تصاعدي ↑" : "تنازلي ↓",
-                          style: const TextStyle(fontWeight: FontWeight.bold),
-                        ),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: MyColors.mainColor(context),
-                          foregroundColor: Colors.white,
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 16),
-                  Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: Colors.grey[100],
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: Colors.black12),
-                    ),
-                    child: Column(
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: TextField(
-                                controller: applyAllController,
-                                keyboardType: TextInputType.number,
-                                decoration: const InputDecoration(
-                                  labelText: "الحد الأدنى للكل",
-                                  border: OutlineInputBorder(),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            ElevatedButton(
-                              onPressed: () {
-                                final store = BlocProvider.of<StoreCubit>(context, listen: false).state;
-                                _applyAllMinStock(store);
-                              },
-                              child: const Text("تطبيق"),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 10),
-                        SizedBox(
-                          width: double.infinity,
-                          child: ElevatedButton.icon(
-                            onPressed: () {
-                              final store = BlocProvider.of<StoreCubit>(context, listen: false).state;
-                              _exportLowStockPdf(store);
-                            },
-                            icon: const Icon(Icons.picture_as_pdf),
-                            label: const Text("تصدير تقرير المخزون"),
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: Colors.redAccent,
-                              foregroundColor: Colors.white,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        SizedBox(
-                          width: double.infinity,
-                          child: ElevatedButton.icon(
-                            onPressed: () => _addProductFromImage(),
-                            icon: const Icon(Icons.image_search),
-                            label: const Text("اضف منتجات من صورة"),
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: MyColors.mainColor(context),
-                              foregroundColor: Colors.white,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        SizedBox(
-                          width: double.infinity,
-                          child: OutlinedButton.icon(
-                            onPressed: _showSavedAliasesDialog,
-                            icon: const Icon(Icons.link),
-                            label: const Text("الأسماء المحفوظة"),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                    children: [
-                      _buildTotalCard("مجموع الديون", totalDebts),
-                      _buildTotalCard("الربح الكلي", totalProfit),
-                    ],
-                  ),
-                  const SizedBox(height: 20),
-                  ScrollArrowButtons(
-                    onScrollUp: () => _scrollBy(-220),
-                    onScrollDown: () => _scrollBy(220),
-                  ),
-                  const SizedBox(height: 10),
-                  _buildSelectionBar(),
-                  Expanded(
-                    child: ListView.builder(
-                      controller: _scrollController,
-                      itemCount: products.length,
-                      itemBuilder: (context, index) => _buildProductCard(products[index]),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
+          : _buildNarrowLayout(context),
+    );
   }
 
-  Widget _buildTotalCard(String label, double value) {
+  /// A figure card. [value] null shows a placeholder while loading.
+  Widget _buildTotalCard(
+    String label,
+    double? value, {
+    IconData? icon,
+    Color? color,
+    String? hint,
+    bool isCount = false,
+  }) {
+    final text = value == null
+        ? '…'
+        : isCount
+            ? value.round().toString()
+            : "${DisplayFormatters.price(value)} دج";
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+      constraints: const BoxConstraints(minWidth: 140),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
       decoration: BoxDecoration(
         color: MyColors.secondColor(context),
         borderRadius: BorderRadius.circular(12),
+        border: color == null ? null : Border(top: BorderSide(color: color, width: 3)),
       ),
       child: Column(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Text(
-            value.toStringAsFixed(2),
-            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (icon != null) ...[
+                Icon(icon, size: 18, color: color),
+                const SizedBox(width: 6),
+              ],
+              Text(label, style: const TextStyle(fontSize: 13)),
+            ],
           ),
           const SizedBox(height: 4),
-          Text(label, style: const TextStyle(fontSize: 14)),
+          Text(
+            text,
+            style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: color),
+          ),
+          if (hint != null)
+            Text(hint, style: const TextStyle(fontSize: 11, color: Colors.black54)),
         ],
       ),
     );

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:simple_pos/components/dispose_with.dart';
 import 'package:flutter/services.dart';
 import 'package:simple_pos/styles/my_colors.dart';
 import 'package:simple_pos/services/local_database/model/tablecustomers.dart';
@@ -27,7 +28,8 @@ Future<void> showEditCustomerDialog(
   return showDialog(
     context: context,
     builder: (context) {
-      return Dialog(
+      // cleanup runs once the dialog has fully closed.
+      return DisposeWith(onDispose: cleanup, child: Dialog(
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(20),
         ),
@@ -84,7 +86,6 @@ Future<void> showEditCustomerDialog(
                   }
                   onEdit(nameController.text, phoneController.text);
                   Navigator.pop(context);
-                  cleanup();
                 },
               ),
               const SizedBox(height: 20),
@@ -100,7 +101,6 @@ Future<void> showEditCustomerDialog(
                     ),
                     onPressed: () {
                       Navigator.pop(context);
-                      cleanup();
                     },
                     child: const Text("إلغاء", style: TextStyle(fontSize: 20, color: Colors.white)),
                   ),
@@ -121,7 +121,6 @@ Future<void> showEditCustomerDialog(
 
                       onEdit(nameController.text, phoneController.text);
                       Navigator.pop(context);
-                      cleanup();
                     },
                     child: const Text("حفظ", style: TextStyle(fontSize: 20, color: Colors.white)),
                   ),
@@ -130,7 +129,7 @@ Future<void> showEditCustomerDialog(
             ],
           ),
         ),
-      );
+      ));
     },
   );
 }

@@ -44,3 +44,6 @@ app.*.map.json
 
 readme.md
 PROJECT_OVERVIEW.md
+
+# Local run settings with Supabase/Gemini keys (see .vscode/launch.json)
+dart_defines.json

@@ -1,12 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:simple_pos/services/auth/simple_auth_service.dart';
 import 'package:simple_pos/services/supabase/web_realtime_service.dart';
+import 'package:simple_pos/services/pos_api/pos_api_server.dart';
 import 'package:simple_pos/services/sync/sync_service.dart';
 
 /// Logs out (online or offline session) and returns to the login page.
 Future<void> logoutToLogin(BuildContext context) async {
   final navigator = Navigator.of(context, rootNavigator: true);
   await WebRealtimeService.instance.dispose();
+  await PosApiServer.instance.dispose();
   await SimpleAuthService.instance.logout();
   navigator.popUntil((route) => route.isFirst);
 }

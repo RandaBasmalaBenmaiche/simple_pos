@@ -1,3 +1,4 @@
+import '../../utils/log.dart';
 import '../dbFactory.dart';
 
 class DDebtPaymentsTable {
@@ -6,15 +7,44 @@ class DDebtPaymentsTable {
   Future<List<Map<String, dynamic>>> getPaymentsByCustomer(int customerId) async {
     try {
       final db = await DBfactory.getDatabase();
-      final snapshots = await DBfactory.debtPaymentsStore.find(db);
-      final payments = snapshots
+      final snapshots = await DBfactory.debtPaymentsStore.find(
+        db,
+        finder: Finder(
+          // Same rule as _normalize: a non-int customer_id counts as 0.
+          filter: Filter.custom((raw) {
+            final rawCustomer = raw['customer_id'];
+            return (rawCustomer is int ? rawCustomer : 0) == customerId;
+          }),
+        ),
+      );
+      return snapshots
           .map((snapshot) => _normalize(snapshot.key, snapshot.value))
-          .where((payment) => payment['customer_id'] == customerId)
           .toList()
         ..sort((a, b) => (b['id'] as int).compareTo(a['id'] as int));
-      return payments;
     } catch (e, stacktrace) {
-      print('$e --> $stacktrace');
+      logDebug('$e --> $stacktrace');
+      return [];
+    }
+  }
+
+  /// Every debt payment recorded in [storeId], in no particular order.
+  Future<List<Map<String, dynamic>>> getPaymentsByStore(int storeId) async {
+    try {
+      final db = await DBfactory.getDatabase();
+      final snapshots = await DBfactory.debtPaymentsStore.find(
+        db,
+        finder: Finder(
+          filter: Filter.custom((raw) {
+            final rawStore = raw['store_id'];
+            return (rawStore is int ? rawStore : 0) == storeId;
+          }),
+        ),
+      );
+      return [
+        for (final snapshot in snapshots) _normalize(snapshot.key, snapshot.value),
+      ];
+    } catch (e, stacktrace) {
+      logDebug('$e --> $stacktrace');
       return [];
     }
   }

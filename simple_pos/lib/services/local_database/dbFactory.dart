@@ -1,5 +1,6 @@
 import 'package:uuid/uuid.dart';
 
+import '../utils/log.dart';
 import 'hive_database.dart';
 export 'hive_database.dart';
 
@@ -9,7 +10,7 @@ class DBfactory {
 
   static HiveDatabase? _database;
 
-  static final StoreRef<String, Object?> _metaStore =
+  static const StoreRef<String, Object?> _metaStore =
       StoreRef<String, Object?>('meta');
   static final StoreRef<int, Map<String, Object?>> storesStore =
       intMapStoreFactory.store('stores');
@@ -94,6 +95,7 @@ class DBfactory {
       await deleteHiveDatabase(_database!);
     }
     _database = null;
+    _outboxIndex = null;
   }
 
   static Future<Object?> getMetaValue(String key) async {
@@ -159,7 +161,7 @@ class DBfactory {
     final now = nowIso();
     final localId = record['id'] as int?;
     if (localId == null) {
-      print('CRITICAL: queueUpsert called for table $table with null record id. Record: $record');
+      logDebug('CRITICAL: queueUpsert called for table $table with null record id. Record: $record');
       throw StateError('Cannot queue sync for table $table: record missing id');
     }
     final payload = Map<String, Object?>.from(record)
@@ -183,7 +185,7 @@ class DBfactory {
     };
 
     if (existing != null) {
-      await syncOutboxStore.record(existing.key).put(client, {
+      await putOutboxRecord(client, existing.key, {
         'id': existing.key,
         ...outboxData,
       });
@@ -191,7 +193,7 @@ class DBfactory {
     }
 
     final outboxId = await allocateId(client, 'sync_outbox');
-    await syncOutboxStore.record(outboxId).put(client, {
+    await putOutboxRecord(client, outboxId, {
       'id': outboxId,
       ...outboxData,
     });
@@ -225,7 +227,7 @@ class DBfactory {
     };
 
     if (existing != null) {
-      await syncOutboxStore.record(existing.key).put(client, {
+      await putOutboxRecord(client, existing.key, {
         'id': existing.key,
         ...outboxData,
       });
@@ -233,10 +235,72 @@ class DBfactory {
     }
 
     final outboxId = await allocateId(client, 'sync_outbox');
-    await syncOutboxStore.record(outboxId).put(client, {
+    await putOutboxRecord(client, outboxId, {
       'id': outboxId,
       ...outboxData,
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Outbox index: (table, record_sync_id) -> outbox key.
+  //
+  // Every write queues an outbox row, and each queue call must find the
+  // record's existing row (there is at most one per record). Without this
+  // index that lookup was a full scan + deep copy of the outbox per write,
+  // which made imports and startup quadratic. All outbox writes must go
+  // through [putOutboxRecord] / [deleteOutboxRecord] to keep it current;
+  // lookups still verify the row they find, so a stale entry is harmless.
+  // ---------------------------------------------------------------------------
+
+  static Map<String, int>? _outboxIndex;
+
+  static String _outboxIndexKey(Object? table, Object? recordSyncId) =>
+      '$table|$recordSyncId';
+
+  static Future<Map<String, int>> _getOutboxIndex(DatabaseClient client) async {
+    final existing = _outboxIndex;
+    if (existing != null) return existing;
+
+    final index = <String, int>{};
+    await syncOutboxStore.forEachRaw(client, (key, raw) {
+      final table = raw['table'];
+      final recordSyncId = raw['record_sync_id'];
+      if (table != null && recordSyncId != null) {
+        index[_outboxIndexKey(table, recordSyncId)] = key;
+      }
+    });
+    _outboxIndex = index;
+    return index;
+  }
+
+  static Future<void> putOutboxRecord(
+    DatabaseClient client,
+    int key,
+    Map<String, Object?> value,
+  ) async {
+    final index = await _getOutboxIndex(client);
+    await syncOutboxStore.record(key).put(client, value);
+    index[_outboxIndexKey(value['table'], value['record_sync_id'])] = key;
+  }
+
+  static Future<void> deleteOutboxRecord(DatabaseClient client, int key) async {
+    final index = await _getOutboxIndex(client);
+    final existing = await syncOutboxStore.record(key).get(client);
+    await syncOutboxStore.record(key).delete(client);
+    if (existing != null) {
+      final indexKey =
+          _outboxIndexKey(existing['table'], existing['record_sync_id']);
+      if (index[indexKey] == key) index.remove(indexKey);
+    }
+  }
+
+  /// Whether a record already has a queued outbox row.
+  static Future<bool> hasOutboxRecord(
+    DatabaseClient client, {
+    required String table,
+    required String recordSyncId,
+  }) async {
+    return await _findOutboxRecord(client, table, recordSyncId) != null;
   }
 
   static Future<RecordSnapshot<int, Map<String, Object?>>?> _findOutboxRecord(
@@ -244,20 +308,19 @@ class DBfactory {
     String table,
     String recordSyncId,
   ) async {
-    final matches = await syncOutboxStore.find(
-      client,
-      finder: Finder(
-        filter: Filter.and([
-          Filter.equals('table', table),
-          Filter.equals('record_sync_id', recordSyncId),
-        ]),
-        limit: 1,
-      ),
-    );
-    if (matches.isEmpty) {
+    final index = await _getOutboxIndex(client);
+    final indexKey = _outboxIndexKey(table, recordSyncId);
+    final key = index[indexKey];
+    if (key == null) return null;
+
+    final value = await syncOutboxStore.record(key).get(client);
+    if (value == null ||
+        value['table'] != table ||
+        value['record_sync_id']?.toString() != recordSyncId) {
+      index.remove(indexKey);
       return null;
     }
-    return matches.first;
+    return RecordSnapshot(key, value);
   }
 
   static Future<void> removeOutboxForRecord(
@@ -269,7 +332,7 @@ class DBfactory {
     if (existing == null) {
       return;
     }
-    await syncOutboxStore.record(existing.key).delete(client);
+    await deleteOutboxRecord(client, existing.key);
   }
 
   static Future<void> reserveId(
@@ -284,75 +347,98 @@ class DBfactory {
     }
   }
 
-  static Future<void> markRecordSynced({
-    required String table,
-    required int recordId,
-    required String expectedUpdatedAt,
-  }) async {
-    final store = syncManagedStores[table];
-    if (store == null) return;
-
+  /// Called after a successful upload. In one transaction, for each uploaded
+  /// operation: marks the record synced (only if it wasn't edited while the
+  /// upload was in flight) and drops its outbox row (only if it wasn't
+  /// re-queued meanwhile, so that newer edit still gets uploaded).
+  static Future<void> completeUploads(
+    List<
+            ({
+              int outboxKey,
+              String? outboxUpdatedAt,
+              String table,
+              int? recordId,
+              String? recordUpdatedAt,
+            })>
+        uploads,
+  ) async {
+    if (uploads.isEmpty) return;
     final db = await getDatabase();
     await db.transaction((txn) async {
-      final existing = await store.record(recordId).get(txn);
-      if (existing == null) return;
+      final now = nowIso();
+      for (final upload in uploads) {
+        final store = syncManagedStores[upload.table];
+        final recordId = upload.recordId;
+        if (store != null && recordId != null && upload.recordUpdatedAt != null) {
+          final existing = await store.record(recordId).get(txn);
+          if (existing != null &&
+              existing['updated_at']?.toString() == upload.recordUpdatedAt) {
+            await store.record(recordId).put(txn, {
+              ...existing,
+              'sync_status': 'synced',
+              'last_synced_at': now,
+            });
+          }
+        }
 
-      if (existing['updated_at']?.toString() != expectedUpdatedAt) {
-        return;
+        final outboxRow = await syncOutboxStore.record(upload.outboxKey).get(txn);
+        if (outboxRow != null &&
+            outboxRow['updated_at']?.toString() == upload.outboxUpdatedAt) {
+          await deleteOutboxRecord(txn, upload.outboxKey);
+        }
       }
-
-      await store.record(recordId).put(txn, {
-        ...existing,
-        'sync_status': 'synced',
-        'last_synced_at': nowIso(),
-      });
     });
   }
 
   static Future<void> _cleanupCorruptProductAliases(DatabaseClient client) async {
-    // 1. Clean up corrupt records in the main table
-    final snapshots = await productAliasesStore.find(client);
-    for (final snapshot in snapshots) {
-      final record = snapshot.value;
-      if (record['product_id'] == null || record['store_id'] == null) {
-        final syncId = record['sync_id']?.toString();
-        await productAliasesStore.record(snapshot.key).delete(client);
-        if (syncId != null && syncId.isNotEmpty) {
-          await removeOutboxForRecord(
-            client,
-            table: 'product_aliases',
-            recordSyncId: syncId,
-          );
-        }
-        print('Cleaned up corrupt product_alias record: ${snapshot.key}');
+    // 1. Clean up corrupt records in the main table, and remember the
+    //    sync_ids of the aliases that remain (one pass, no copies).
+    final corruptAliases = <int, String?>{};
+    final remainingAliasSyncIds = <String>{};
+    await productAliasesStore.forEachRaw(client, (key, raw) {
+      if (raw['product_id'] == null || raw['store_id'] == null) {
+        corruptAliases[key] = raw['sync_id']?.toString();
+      } else {
+        final syncId = raw['sync_id']?.toString();
+        if (syncId != null) remainingAliasSyncIds.add(syncId);
       }
+    });
+
+    for (final entry in corruptAliases.entries) {
+      await productAliasesStore.record(entry.key).delete(client);
+      final syncId = entry.value;
+      if (syncId != null && syncId.isNotEmpty) {
+        await removeOutboxForRecord(
+          client,
+          table: 'product_aliases',
+          recordSyncId: syncId,
+        );
+      }
+      logDebug('Cleaned up corrupt product_alias record: ${entry.key}');
     }
 
-    // 2. Clean up orphaned or corrupt entries in the Outbox
-    final outbox = await syncOutboxStore.find(client);
-    for (final op in outbox) {
-      final val = op.value;
-      if (val['table'] == 'product_aliases') {
-        final recordSyncId = val['record_sync_id']?.toString();
-        final payload = val['payload'] as Map?;
+    // 2. Clean up orphaned or corrupt alias entries in the outbox.
+    final staleOutboxKeys = <int>[];
+    await syncOutboxStore.forEachRaw(client, (key, raw) {
+      if (raw['table'] != 'product_aliases') return;
+      final recordSyncId = raw['record_sync_id']?.toString();
+      final payload = raw['payload'];
 
-        // Delete if payload is missing critical IDs OR if the main record is gone
-        bool isCorrupt = payload == null || payload['local_id'] == null;
-        bool isOrphaned = false;
+      final isCorrupt = payload is! Map || payload['local_id'] == null;
+      // An upsert whose alias no longer exists locally is orphaned. A queued
+      // delete is *expected* to have no local alias: keep it, or the delete
+      // would never reach Supabase.
+      final isOrphaned = !isCorrupt &&
+          raw['operation'] != 'delete' &&
+          recordSyncId != null &&
+          !remainingAliasSyncIds.contains(recordSyncId);
 
-        if (!isCorrupt && recordSyncId != null) {
-          final existing = await productAliasesStore.find(
-            client,
-            finder: Finder(filter: Filter.equals('sync_id', recordSyncId)),
-          );
-          if (existing.isEmpty) isOrphaned = true;
-        }
+      if (isCorrupt || isOrphaned) staleOutboxKeys.add(key);
+    });
 
-        if (isCorrupt || isOrphaned) {
-          await syncOutboxStore.record(op.key).delete(client);
-          print('Cleaned up corrupt/orphaned product_alias from outbox: ${op.key}');
-        }
-      }
+    for (final key in staleOutboxKeys) {
+      await deleteOutboxRecord(client, key);
+      logDebug('Cleaned up corrupt/orphaned product_alias from outbox: $key');
     }
   }
 
@@ -390,7 +476,17 @@ class DBfactory {
             await store.record(snapshot.key).put(txn, normalized);
           }
 
-          if (changed || normalized['sync_status'] != 'synced') {
+          // An unsynced row that is already queued needs nothing: re-queuing
+          // it on every startup only rewrote the outbox row.
+          final needsQueue = changed ||
+              (normalized['sync_status'] != 'synced' &&
+                  !await hasOutboxRecord(
+                    txn,
+                    table: tableName,
+                    recordSyncId: normalized['sync_id'].toString(),
+                  ));
+
+          if (needsQueue) {
             await queueUpsert(
               txn,
               table: tableName,

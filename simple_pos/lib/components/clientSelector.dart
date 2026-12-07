@@ -21,7 +21,7 @@ class ClientInputFormatter extends TextInputFormatter {
       final textBeforeSpace = newText.trim();
       if (RegExp(r'^[0-9]+$').hasMatch(textBeforeSpace)) {
         onSpacePressed(textBeforeSpace);
-        return TextEditingValue(text: '');
+        return const TextEditingValue(text: '');
       }
       // If not all digits, allow the space (name search mode)
       return newValue;

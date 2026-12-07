@@ -1,8 +1,11 @@
 import 'package:simple_pos/services/local_database/dbFactory.dart';
-import '../../supabase/web_runtime.dart';
 import '../../sync/sync_service.dart';
+import '../../utils/log.dart';
 
 class DAliasesTable {
+  static String _nameKey(Object? name) =>
+      (name?.toString() ?? '').trim().toLowerCase();
+
   Future<int?> saveAlias({
     required int productId,
     required String productSyncId,
@@ -35,16 +38,10 @@ class DAliasesTable {
         return id;
       });
 
-      if (id != null) {
-        if (useSupabaseWeb) {
-          await SyncService.instance.flush();
-        } else {
-          SyncService.instance.scheduleSync();
-        }
-      }
+      SyncService.instance.scheduleSync();
       return id;
     } catch (e, stacktrace) {
-      print('Save alias error: $e --> $stacktrace');
+      logDebug('Save alias error: $e --> $stacktrace');
       return null;
     }
   }
@@ -64,26 +61,31 @@ class DAliasesTable {
             .toLowerCase()
             .compareTo((b['alias_name'] as String).toLowerCase()));
     } catch (e, stacktrace) {
-      print('Get aliases by store error: $e --> $stacktrace');
+      logDebug('Get aliases by store error: $e --> $stacktrace');
+      return [];
+    }
+  }
+
+  /// Every alias of every store, in id order, read in one pass. For callers
+  /// that look up many names at once (the AI import matching dialog).
+  Future<List<Map<String, dynamic>>> getAllAliases() async {
+    try {
+      final db = await DBfactory.getDatabase();
+      final snapshots = await DBfactory.productAliasesStore.find(db);
+      return snapshots
+          .map((snapshot) => _normalize(snapshot.key, snapshot.value))
+          .toList();
+    } catch (e, stacktrace) {
+      logDebug('Get all aliases error: $e --> $stacktrace');
       return [];
     }
   }
 
   Future<Map<String, dynamic>?> getAliasForName(String name, int storeId) async {
     try {
-      final db = await DBfactory.getDatabase();
-      final normalizedName = name.trim().toLowerCase();
-      final snapshots = await DBfactory.productAliasesStore.find(db);
-      for (final snapshot in snapshots) {
-        final record = snapshot.value as Map<String, Object?>;
-        if (record['alias_name']?.toString().trim().toLowerCase() == normalizedName &&
-            record['store_id'] == storeId) {
-          return _normalize(snapshot.key, record);
-        }
-      }
-      return null;
+      return await _findAliasByName(name, storeId);
     } catch (e, stacktrace) {
-      print('Get alias error: $e --> $stacktrace');
+      logDebug('Get alias error: $e --> $stacktrace');
       return null;
     }
   }
@@ -91,17 +93,20 @@ class DAliasesTable {
   Future<Map<String, dynamic>?> getAliasForNameGlobal(String name) async {
     try {
       final db = await DBfactory.getDatabase();
-      final normalizedName = name.trim().toLowerCase();
-      final snapshots = await DBfactory.productAliasesStore.find(db);
-      for (final snapshot in snapshots) {
-        final record = snapshot.value as Map<String, Object?>;
-        if (record['alias_name']?.toString().trim().toLowerCase() == normalizedName) {
-          return _normalize(snapshot.key, record);
-        }
-      }
-      return null;
+      final normalizedName = _nameKey(name);
+      final matches = await DBfactory.productAliasesStore.find(
+        db,
+        finder: Finder(
+          filter: Filter.custom(
+            (raw) => _nameKey(raw['alias_name']) == normalizedName,
+          ),
+          limit: 1,
+        ),
+      );
+      if (matches.isEmpty) return null;
+      return _normalize(matches.first.key, matches.first.value);
     } catch (e, stacktrace) {
-      print('Get alias global error: $e --> $stacktrace');
+      logDebug('Get alias global error: $e --> $stacktrace');
       return null;
     }
   }
@@ -125,32 +130,31 @@ class DAliasesTable {
         );
         return true;
       });
-      if (deleted) {
-        if (useSupabaseWeb) {
-          await SyncService.instance.flush();
-        } else {
-          SyncService.instance.scheduleSync();
-        }
-      }
+      if (deleted) SyncService.instance.scheduleSync();
       return deleted;
     } catch (e, stacktrace) {
-      print('Delete alias error: $e --> $stacktrace');
+      logDebug('Delete alias error: $e --> $stacktrace');
       return false;
     }
   }
 
+  /// First alias (lowest id) of [storeId] named [name], case-insensitive.
   Future<Map<String, dynamic>?> _findAliasByName(String name, int storeId) async {
     final db = await DBfactory.getDatabase();
-    final normalizedName = name.trim().toLowerCase();
-    final snapshots = await DBfactory.productAliasesStore.find(db);
-    for (final snapshot in snapshots) {
-      final record = snapshot.value as Map<String, Object?>;
-      if (record['alias_name']?.toString().trim().toLowerCase() == normalizedName &&
-          record['store_id'] == storeId) {
-        return _normalize(snapshot.key, record);
-      }
-    }
-    return null;
+    final normalizedName = _nameKey(name);
+    final matches = await DBfactory.productAliasesStore.find(
+      db,
+      finder: Finder(
+        filter: Filter.custom(
+          (raw) =>
+              raw['store_id'] == storeId &&
+              _nameKey(raw['alias_name']) == normalizedName,
+        ),
+        limit: 1,
+      ),
+    );
+    if (matches.isEmpty) return null;
+    return _normalize(matches.first.key, matches.first.value);
   }
 
   Map<String, dynamic> _normalize(int id, Map<String, Object?> raw) {

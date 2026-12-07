@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:google_generative_ai/google_generative_ai.dart';
 import 'package:flutter/foundation.dart';
+import 'package:simple_pos/services/utils/log.dart';
 
 class GeminiService {
   static final GeminiService instance = GeminiService._();
@@ -8,7 +9,12 @@ class GeminiService {
 
   static const String _apiKey = String.fromEnvironment('GEMINI_API_KEY');
 
-  Future<List<Map<String, String>>> extractProductsFromImage(List<int> imageBytes) async {
+  /// [mimeType] must describe [imageBytes] (e.g. `image/png`): Gemini
+  /// decodes the data according to it.
+  Future<List<Map<String, String>>> extractProductsFromImage(
+    List<int> imageBytes, {
+    String mimeType = 'image/jpeg',
+  }) async {
     if (_apiKey.isEmpty) {
       throw Exception('Gemini API Key not configured. Please provide it via --dart-define=GEMINI_API_KEY=...');
     }
@@ -18,7 +24,7 @@ class GeminiService {
       apiKey: _apiKey,
     );
 
-    final prompt = '''
+    const prompt = '''
 You are a specialized OCR and product extraction agent for a POS system. Your task is to read an image of a product list or invoice and extract all products and their quantities.
 
 Follow these rules strictly:
@@ -48,7 +54,7 @@ Expected JSON format:
     final content = [
       Content.multi([
         TextPart(prompt),
-        DataPart('image/jpeg', Uint8List.fromList(imageBytes)),
+        DataPart(mimeType, Uint8List.fromList(imageBytes)),
       ])
     ];
 
@@ -75,7 +81,7 @@ Expected JSON format:
         };
       }).toList();
     } catch (e) {
-      print('Gemini extraction error: $e');
+      logDebug('Gemini extraction error: $e');
       rethrow;
     }
   }

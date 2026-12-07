@@ -1,3 +1,4 @@
+import '../../utils/log.dart';
 import '../dbFactory.dart';
 
 /// True once an invoice has been cancelled. Voided invoices stay in history
@@ -13,15 +14,22 @@ class DInvoiceTable {
   Future<List<Map<String, dynamic>>> getInvoices(int storeId) async {
     try {
       final db = await DBfactory.getDatabase();
-      final snapshots = await DBfactory.invoicesStore.find(db);
-      final invoices = snapshots
+      final snapshots = await DBfactory.invoicesStore.find(
+        db,
+        finder: Finder(
+          // Same rule as _normalize: a non-int store_id counts as 0.
+          filter: Filter.custom((raw) {
+            final rawStore = raw['store_id'];
+            return (rawStore is int ? rawStore : 0) == storeId;
+          }),
+        ),
+      );
+      return snapshots
           .map((snapshot) => _normalize(snapshot.key, snapshot.value))
-          .where((invoice) => invoice['store_id'] == storeId)
           .toList()
         ..sort((a, b) => (b['id'] as int).compareTo(a['id'] as int));
-      return invoices;
     } catch (e, stacktrace) {
-      print('$e --> $stacktrace');
+      logDebug('$e --> $stacktrace');
       return [];
     }
   }
@@ -33,7 +41,7 @@ class DInvoiceTable {
       if (record == null) return null;
       return _normalize(id, record);
     } catch (e, stacktrace) {
-      print('$e --> $stacktrace');
+      logDebug('$e --> $stacktrace');
       return null;
     }
   }
@@ -64,19 +72,57 @@ class DInvoiceTable {
 class DInvoiceItemsTable {
   DInvoiceItemsTable();
 
+  /// Reads `invoice_id` the same way [_normalize] does (int or numeric
+  /// String; anything else counts as 0).
+  static int _invoiceIdOf(Map<dynamic, dynamic> raw) =>
+      int.tryParse(raw['invoice_id']?.toString() ?? '') ?? 0;
+
   Future<List<Map<String, dynamic>>> getItemsByInvoiceId(int invoiceId) async {
     try {
       final db = await DBfactory.getDatabase();
-      final snapshots = await DBfactory.invoiceItemsStore.find(db);
+      final snapshots = await DBfactory.invoiceItemsStore.find(
+        db,
+        finder: Finder(
+          filter: Filter.custom((raw) => _invoiceIdOf(raw) == invoiceId),
+        ),
+      );
       return snapshots
           .map((snapshot) => _normalize(snapshot.key, snapshot.value))
-          .where((item) => item['invoice_id'] == invoiceId)
           .toList()
         ..sort((a, b) => (a['id'] as int).compareTo(b['id'] as int));
     } catch (e, stacktrace) {
-      print('$e --> $stacktrace');
+      logDebug('$e --> $stacktrace');
       return [];
     }
+  }
+
+  /// Items of many invoices in one scan, grouped by invoice id (each list in
+  /// id order, like [getItemsByInvoiceId]). Invoices without items are
+  /// absent from the result.
+  Future<Map<int, List<Map<String, dynamic>>>> getItemsByInvoiceIds(
+    Set<int> invoiceIds,
+  ) async {
+    final grouped = <int, List<Map<String, dynamic>>>{};
+    if (invoiceIds.isEmpty) return grouped;
+    try {
+      final db = await DBfactory.getDatabase();
+      final snapshots = await DBfactory.invoiceItemsStore.find(
+        db,
+        finder: Finder(
+          filter: Filter.custom((raw) => invoiceIds.contains(_invoiceIdOf(raw))),
+        ),
+      );
+      for (final snapshot in snapshots) {
+        final item = _normalize(snapshot.key, snapshot.value);
+        grouped.putIfAbsent(item['invoice_id'] as int, () => []).add(item);
+      }
+      for (final items in grouped.values) {
+        items.sort((a, b) => (a['id'] as int).compareTo(b['id'] as int));
+      }
+    } catch (e, stacktrace) {
+      logDebug('$e --> $stacktrace');
+    }
+    return grouped;
   }
 
   Map<String, dynamic> _normalize(int id, Map<String, Object?> raw) {

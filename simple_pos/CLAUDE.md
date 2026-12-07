@@ -2,7 +2,7 @@
 
 > A bilingual (Arabic/French, RTL) point-of-sale app for two small Algerian shops (Kiosque Djalil Ranim and Quincaillerie, Annaba). Flutter, targets Android/iOS/Web. Offline-first: a local Hive database is the system of record, with an optional background sync to Supabase for multi-device use. There is no in-app signup — users are created directly in the Supabase dashboard.
 
-This file replaces the old `PROJECT_OVERVIEW.md` (which was gitignored/local-only and had drifted out of date). For a performance backlog and a half-finished-feature backlog, see [OPTIMIZATIONS.md](OPTIMIZATIONS.md) and [UNFINISHED_FEATURES.md](UNFINISHED_FEATURES.md) — this file intentionally doesn't duplicate their content.
+This file replaces the old `PROJECT_OVERVIEW.md` (which was gitignored/local-only and had drifted out of date). For the performance work log and a half-finished-feature backlog, see [OPTIMIZATIONS.md](OPTIMIZATIONS.md) and [UNFINISHED_FEATURES.md](UNFINISHED_FEATURES.md) — this file intentionally doesn't duplicate their content.
 
 ---
 
@@ -13,9 +13,11 @@ flutter pub get
 flutter run -d chrome          # web — recommended, exercises the Supabase sync/realtime path
 flutter run                    # auto-detect device
 flutter analyze
-flutter test                   # one test file: test/stock_import_idempotency_test.dart
+flutter test                   # data layer + sync merge, sort order, stock import idempotency
 flutter build web --release --base-href "/simple_pos/"   # the build CI uses
 ```
+
+The phone barcode-scanner app lives next to this one, in `../pos_scanner/` (see §10). Run it with `flutter run -d chrome --dart-define-from-file=../simple_pos/dart_defines.json` from that folder.
 
 The app works fully offline with zero configuration. Supabase sync, realtime, and login are all gated behind compile-time `--dart-define` flags:
 
@@ -26,7 +28,7 @@ The app works fully offline with zero configuration. Supabase sync, realtime, an
 | `SUPABASE_AUTH_USERNAME`, `SUPABASE_AUTH_EMAIL` | The single login identity the app accepts (see §6) | `simple_auth_service.dart` |
 | `GEMINI_API_KEY` | Enables the AI "add products from image" feature | `gemini_service.dart` |
 
-Without `SUPABASE_URL`/`SUPABASE_ANON_KEY` set, login is disabled entirely and the local DB is the only source of truth. CI (`.github/workflows/deploy.yml`) builds for web and deploys `build/web` to GitHub Pages on every push to `main`, passing all of the above as GitHub secrets.
+Without `SUPABASE_URL`/`SUPABASE_ANON_KEY` set, login is disabled entirely and the local DB is the only source of truth. CI (`.github/workflows/main.yml` at the git root; the copy in `simple_pos/.github/` is not used by GitHub) builds both web apps on every push to `main`, puts the scanner's build in `build/web/scanner/`, and deploys `build/web` to GitHub Pages, passing all of the above as GitHub secrets.
 
 ---
 
@@ -34,7 +36,7 @@ Without `SUPABASE_URL`/`SUPABASE_ANON_KEY` set, login is disabled entirely and t
 
 ```
 lib/
-├── main.dart                     # Entry point: Supabase init → Hive DB open → Auth init → Sync init → runApp
+├── main.dart                     # Entry point: runApp(Bootstrap) shows a loader while Supabase init → Hive DB open → Auth init → Sync init run
 ├── pages/                        # One file per top-level screen (see §3)
 ├── components/                   # Reusable dialogs/widgets (add/edit product & customer dialogs, PIN dialog,
 │                                  # AutoComplete, invoice preview, payment history, product-matching dialog, app bar, toggles)
@@ -49,17 +51,20 @@ lib/
     ├── supabase/
     │   ├── supabase_project_config.dart       # Reads the --dart-define flags, calls Supabase.initialize()
     │   ├── supabase_row_mapper.dart           # camelCase (local) ↔ lowercase (Postgres) field renaming
-    │   ├── web_realtime_service.dart          # Web-only: subscribes to Postgres changes, triggers resync
+    │   ├── web_realtime_service.dart          # Web-only: one Postgres-changes channel, schedules an incremental sync
     │   └── web_runtime.dart                   # useSupabaseWeb = kIsWeb && isConfigured
-    ├── sync/sync_service.dart                 # Timer-driven outbox push + full-table pull, last-writer-wins
+    ├── sync/sync_service.dart                 # Batched outbox push + incremental paged pull, last-writer-wins; emits `changes`
     ├── transactions/
     │   ├── local_sale_service.dart            # Sells a cart / voids an invoice atomically (stock, invoice, debt)
     │   └── customer_account_service.dart      # Records a debt payment atomically
-    ├── gemini_service.dart                    # Calls Gemini to extract products from a photo
+    ├── pos_api/                               # POS API for other apps (the phone scanner), see §10
+    ├── reports/sales_report.dart              # Sales/profit/debt of a store over a range of local days
+    ├── gemini_service.dart                    # Calls Gemini to extract products from a photo (deferred import)
+    ├── pdf/pdf_documents.dart                 # Every PDF (invoice, barcode labels, stock report); deferred import, built in compute()
     ├── notification_service.dart
     ├── platform/                              # Conditional imports: web (dart:html) vs io vs stub, for file download/picking
     ├── formatters/display_formatters.dart     # Price/quantity/customer-id display formatting
-    └── utils/sort_utils.dart                  # Arabic/Latin-aware product name sorting
+    └── utils/                                 # sort_utils (Arabic/Latin-aware sorting), log (logDebug), image_downscale (deferred)
 ```
 
 ---
@@ -70,11 +75,13 @@ lib/
 - **`forgot_password.dart`** — collects an email, calls Supabase `resetPasswordForEmail`.
 - **`reset_password.dart`** — shown when `AuthGate` detects a password-recovery session; sets a new password via `auth.updateUser`, then logs out.
 - **`landing.dart`** — home screen: store toggle (1/2), online/offline toggle, and a 2×3 icon grid to Price lookup, Sell, Customers, Stock, History, and "Private Space" (PIN-gated, see §6).
-- **`vendre.dart`** (`POSPage`) — checkout screen: scan/type barcode or name, build a cart, pick or quick-add a customer, commit a full or partial-payment sale via `LocalSaleService`, then navigate to the invoice preview.
-- **`stock.dart`** (`POSPageStock`) — inventory CRUD, CSV import/export, inline quantity/min-stock editing, Arabic/Latin sort toggle, realtime refresh on web.
+- **`vendre.dart`** (`POSPage`) — checkout screen: scan/type barcode or name, build a cart, pick or quick-add a customer, commit a full or partial-payment sale via `LocalSaleService`, then navigate to the invoice preview. While open it also takes `cart_add` requests from the phone scanner (§10); the "ماسح الهاتف" chip opens the scanner link and QR code (`components/phone_scanner_dialog.dart`).
+- **`stock.dart`** (`POSPageStock`) — inventory CRUD, CSV import/export, inline quantity/min-stock editing, Arabic/Latin sort toggle, realtime refresh on web. Each row has a selection checkbox (barcode printing, bulk enable/disable via `components/product_selection_bar.dart`) and an "مفعّل" switch (`is_active`, §7).
 - **`customers.dart`** (`POSPageCustomers`) — customer CRUD, debt payment recording, payment history view, CSV import/export.
 - **`history.dart`** (`POSPageHistorique`) — sales history with year/month/day and date-range filters, expandable invoice line items, per-invoice PDF export, and PIN-protected invoice cancellation (`LocalSaleService.voidInvoice`). Deliberately shows no profit totals (no PIN on this page).
-- **`overview.dart`** (`POSPageOverview`, "Private Space") — the largest page (~1,500 lines): product list with low-stock color coding, per-product price/min-stock editing, EAN-13 barcode generation, batch barcode printing (long-press/right-click to select), low-stock PDF export, the AI "add products from image" flow with a "saved names" (alias) manager, and a daily sales view. Profit figures exclude voided invoices.
+- **`overview.dart`** (`POSPageOverview`, "Private Space") — the largest page: product list with low-stock color coding, per-product price/min-stock editing, EAN-13 barcode generation, a checkbox per product to select it for barcode printing (long-press/right-click also toggle it), an "مفعّل" switch, low/out-of-stock PDF export (active products only), and the AI "add products from image" flow with a "saved names" (alias) manager.
+  - **One period for the whole page** (`components/period_selector.dart`: today / yesterday / last 7 days / this month, a day or range picker, ‹ › arrows that move by the period's length; default today). The totals cards show, for that period, رقم الأعمال (revenue), الربح الصافي, الديون الجديدة (credit given: `total − paid_amount`, 0 for invoices without `paid_amount`) and المدفوعات المستلمة (debt payments received), plus the current outstanding debt of all customers.
+  - **تقرير المبيعات** (sales report) uses the same period: summary, a per-day table when the period spans several days, and per-product quantity/revenue/profit (grouped by barcode + name). All of it comes from `SalesReportService` (`services/reports/sales_report.dart`), which buckets UTC-stored dates by **local** calendar day and excludes voided invoices.
 
 Navigation is 100% imperative (`Navigator.push(MaterialPageRoute(...))`) — there is no named-route table or `go_router`.
 
@@ -85,7 +92,7 @@ Navigation is 100% imperative (`Navigator.push(MaterialPageRoute(...))`) — the
 Primarily **`flutter_bloc`/Cubit**, plus plain `setState` for per-page local UI state, and `ValueNotifier` for auth. Four Cubits are registered at boot in `main.dart` via `MultiBlocProvider`:
 
 - **`StoreCubit extends Cubit<int>`** — active store id (1 or 2), persisted to Hive meta. Drives `MyColors` theming.
-- **`ModeCubit extends Cubit<AppMode>`** (`online`/`offline`) — persisted to Hive meta (`app_mode`) and applied in `main()` before anything syncs; a root `BlocListener` in `main.dart` forwards changes to `SyncService.setOnline` / `WebRealtimeService.setOnline`. Offline is a hard gate: `SyncService.triggerSync` refuses to run, including the direct syncs every write triggers, so changes just queue in `sync_outbox`. It also selects the offline login path. Switching to online after an offline login (no Supabase session) prompts the user to log in online (`promptOnlineLogin` in `components/sync_status_indicator.dart`).
+- **`ModeCubit extends Cubit<AppMode>`** (`online`/`offline`) — persisted to Hive meta (`app_mode`) and applied in `main()` before anything syncs; a root `BlocListener` in `main.dart` forwards changes to `SyncService.setOnline` / `WebRealtimeService.setOnline`. Offline is a hard gate: `SyncService.triggerSync` refuses to run, including the syncs every write schedules, so changes just queue in `sync_outbox`. It also selects the offline login path. Switching to online after an offline login (no Supabase session) prompts the user to log in online (`promptOnlineLogin` in `components/sync_status_indicator.dart`).
 - **`NotificationCubit`** — loads stock/system notifications for the bell icon in the app bar.
 - **`ImportCubit`** — runs the AI image-import background process and emits success/failure.
 
@@ -113,13 +120,20 @@ UI (pages) → D*Table (local_database/model/*) → HiveDatabase (Hive boxes)
 Supabase (remote) → SyncService pull → local D*Table rows (last-writer-wins by updated_at)
 ```
 
-- **`SyncService`** (`services/sync/sync_service.dart`) is timer-driven (default every 20s, see `syncInterval`). Each cycle: pushes pending `sync_outbox` rows one at a time (`upsert`/`delete` by `sync_id`), then pulls all 8 managed tables in full (`stores, customers, stock, product_aliases, invoices, invoice_items, debt_payments, notifications`) and merges with last-writer-wins semantics.
-- **`WebRealtimeService`** (web only) opens a Postgres-changes channel per table and triggers a full `SyncService` resync on any remote change.
-- Every synced row carries `sync_id` (UUID v4), `sync_status` (`pending`/`synced`), `updated_at`, `last_synced_at`, `device_id` — this is how foreign keys (e.g. `invoice.customer_id`) get remapped correctly across devices with different local integer ids.
+- **Writes never wait for the network.** Every `D*Table` write, `LocalSaleService` and `CustomerAccountService` call `SyncService.scheduleSync()`, a 300 ms debounce; a burst of writes shares one sync. `SyncService.flush()` is only for callers that must wait for remote data (the product-matching dialog).
+- **`SyncService`** (`services/sync/sync_service.dart`) also runs on a timer (default every 20s, see `syncInterval`). A cycle pushes, then pulls; a trigger during a running cycle requests one more cycle instead of running in parallel.
+  - **Push:** the outbox is loaded once. Upserts are grouped by table, parents first, then by identical column set (a bulk upsert fills missing columns with NULL), and sent in chunks of 200. Deletes go last, in reverse table order, via `inFilter('sync_id', …)`. A failing chunk is retried row by row. `DBfactory.completeUploads` then marks records synced and removes their outbox rows, skipping any row edited during the upload.
+  - **Pull:** the 8 managed tables (`stores, customers, stock, product_aliases, invoices, invoice_items, debt_payments, notifications`) are pulled **incrementally**. Each table keeps a watermark (`sync_wm_<table>` in Hive meta) on the server-set column `server_updated_at`, re-reads 5 s of overlap, and pages 1,000 rows at a time. Without that column (migration not run, Postgrest `42703`) it falls back to a full paged pull.
+  - **Merge:** last-writer-wins on the client `updated_at`. Rows are matched through `sync_id → local key` maps built once per pull. A `synced` row with the same `updated_at` is skipped (no write), and a newer `pending` local edit is kept until it uploads.
+  - **`SyncService.changes`** (`Stream<Set<String>>`) emits the tables a pull actually wrote to. The pages (`overview`, `stock`, `history`, `customers`, `vendre`) reload from it on every platform.
+- **`WebRealtimeService`** (web only) opens a single channel with one Postgres-changes binding per table, and each event calls `scheduleSync()`.
+- Every synced row carries `sync_id` (UUID v4), `sync_status` (`pending`/`synced`), `updated_at`, `last_synced_at`, `device_id` — this is how foreign keys (e.g. `invoice.customer_id`) get remapped correctly across devices with different local integer ids. `server_updated_at` exists only remotely; `SupabaseRowMapper` strips it in both directions.
+- `sync_outbox` holds at most one row per `(table, record_sync_id)`. `DBfactory` keeps an in-memory index of it; always go through `queueUpsert`/`queueDelete`/`putOutboxRecord`/`deleteOutboxRecord`/`removeOutboxForRecord`, never write the box directly.
 - `LocalSaleService.sellCart` and `CustomerAccountService.recordDebtPayment` wrap their multi-table writes in a single Hive transaction before queuing sync entries.
+- **Transactions are a serial queue with no rollback, and must not nest:** calling anything that opens its own `db.transaction` (e.g. `NotificationService.checkAndCreateNotifications`) from inside a transaction deadlocks. Run such calls after the transaction returns.
 - **Sync status**: `SyncService.status` (`ValueNotifier<SyncStatus>`: offline / signedOut / syncing / failed / pending / synced, plus the outbox count and last error) drives `SyncStatusIndicator` in the app bar. `triggerSync` refreshes it even when it declines to run, so the pending count stays current offline.
 
-See [OPTIMIZATIONS.md](OPTIMIZATIONS.md) for the concrete inefficiencies in this layer (full-table scans instead of indexed lookups, non-incremental sync pulls, N+1 patterns in CSV/AI import).
+[OPTIMIZATIONS.md](OPTIMIZATIONS.md) records the performance work done on this layer and why.
 
 ---
 
@@ -143,7 +157,7 @@ All "models" are plain `Map<String, dynamic>` rows (no formal Dart data classes)
 | Table | Key fields |
 |---|---|
 | `stores` | `id`, `name`, `location`, `is_active` — seeded once with 2 fixed rows ("Kiosque Djallil Ranim", "Quincaillerie") |
-| `stock` | `id`, `store_id`, `productName`, `productPrice`, `productBuyingPrice`, `productCodeBar`, `productQuantity`, `min_stock` |
+| `stock` | `id`, `store_id`, `productName`, `productPrice`, `productBuyingPrice`, `productCodeBar`, `productQuantity`, `min_stock`, `is_active` (1/0; missing = active — read it with `isProductActive()`. Disabled products are left out of the low/out-of-stock PDFs and low-stock alerts only; they can still be sold, searched and printed) |
 | `customers` | `id`, `store_id`, `name`, `phone`, `debt` |
 | `invoices` | `id`, `store_id`, `date`, `total`, `profit`, `customer_name`, `customer_id`, `customer_sync_id`, `total_debt_customer`, `paid_amount` (null on pre-2026-12 invoices), `voided_at` (set when cancelled — use `isInvoiceVoided()`; voided invoices are kept but excluded from profit) |
 | `invoice_items` | `id`, `invoice_id`, `invoice_sync_id`, `productCodeBar`, `productName`, `quantity`, `price`, `profit`, `totalPrice` |
@@ -169,6 +183,7 @@ Remote Supabase column names are lowercase (`productname`, `productcodebar`, ...
 | `arabic_reshaper` / `bidi` | Correct Arabic glyph shaping/bidi order in PDF output |
 | `flutter_typeahead` | Product/customer autocomplete fields |
 | `uuid` | `sync_id` generation |
+| `barcode` | QR code of the phone-scanner link (also used by `pdf` for barcode labels) |
 | `intl` | Date/number formatting |
 
 ---
@@ -176,7 +191,21 @@ Remote Supabase column names are lowercase (`productname`, `productcodebar`, ...
 ## 9. Known schema drift & gotchas
 
 - **`supabase/schema.sql` is the single schema file** (the old root `SUPABASE_SQL.sql` was merged in). Later columns are added with re-runnable `add column if not exists`. Invoices are sent to Supabase as-is (`SupabaseRowMapper.toRemote` default case), so **any new local invoice field needs its column added on the live project first**, or every invoice upload fails.
+- **Run the `server_updated_at` migration** at the end of `supabase/schema.sql` on the live project (re-runnable). It adds the column, a trigger that sets it on every insert/update, and an index, on all 8 tables. Without it sync still works but re-downloads every table each cycle. A newly added synced table needs the same column + trigger.
+- **Run the `stock.is_active` migration before deploying a version that writes it** (`alter table public.stock add column if not exists is_active ...` in `supabase/schema.sql`). The mapper sends unknown stock fields as-is, so without the column every stock upload fails with `42703`.
+- **The POS API needs the `realtime.messages` policies** at the end of `supabase/schema.sql` (authenticated users may send/receive on `pos-api:%` topics), and Realtime's "Allow public access" should be off so the anon key alone can't join those channels.
 - **Deletes don't propagate on pull**: `SyncService` pull only upserts and never removes local rows deleted remotely. Prefer a flag (like `invoices.voided_at`) over hard deletes for anything that must disappear on all devices.
-- There is no `test/` coverage beyond one idempotency test (`test/stock_import_idempotency_test.dart`) — most logic is unverified by automated tests.
+- Test coverage is limited to the data layer and sync merge (`test/data_layer_test.dart`, including `is_active`), sorting (`test/sort_utils_test.dart`), stock-import idempotency, the sales report (`test/sales_report_test.dart`), the POS API handler (`test/pos_api_test.dart`) and the PIN dialog — pages, the Realtime transport and the network half of sync are untested. Tests point Hive at a temp dir with `HiveDatabase.useDirectoryForTesting`.
+- Logging goes through `logDebug` (`services/utils/log.dart`); `avoid_print` is enabled.
 
-For the full performance and unfinished-feature backlogs, see **[OPTIMIZATIONS.md](OPTIMIZATIONS.md)** and **[UNFINISHED_FEATURES.md](UNFINISHED_FEATURES.md)**.
+---
+
+## 10. POS API and the phone scanner app
+
+Other apps talk to an **open POS** over a Supabase Realtime **private** broadcast channel, `pos-api:<storeId>`; the POS does the work with its usual rules (stock checks, alerts, offline-first sync), so it stays the only writer. The full contract (envelopes, requests, error codes) is in **[POS_API.md](POS_API.md)**; keep it, `lib/services/pos_api/pos_api_protocol.dart` and `../pos_scanner/lib/protocol.dart` in step.
+
+- `pos_api/pos_api_server.dart` (`PosApiServer`, singleton): joins the channel only when online **and** logged in to Supabase, follows the active store (`main.dart` listeners), tracks presence `{role: pos, station_id, label, store_id, checkout_open}` and answers `request` broadcasts addressed to its `station_id` (the device id) with `response` broadcasts.
+- `pos_api/pos_api_handler.dart` (`PosApiHandler`): transport-free, tested directly. Requests: `ping`, `lookup`, `cart_add` (forwarded to the open checkout via `PosApiServer.setCheckout`, else `checkout_closed`), `create_product`, `add_stock`. Inputs are validated; a repeated request id returns the first answer (clients retry).
+- **`../pos_scanner/`** — a separate Flutter web app (same `--dart-define`s, no Gemini key) deployed at `/simple_pos/scanner/`: login → pick store and POS station (from presence) → camera scanner (`mobile_scanner`) or typed/Bluetooth codes. Mode **البيع** sends `cart_add`; mode **المخزن** shows the product with "add quantity", and an unknown code opens a "new product" form. Tests: `pos_scanner/test/protocol_test.dart`.
+
+For the performance work log and the unfinished-feature backlog, see **[OPTIMIZATIONS.md](OPTIMIZATIONS.md)** and **[UNFINISHED_FEATURES.md](UNFINISHED_FEATURES.md)**.

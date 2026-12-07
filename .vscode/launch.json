@@ -1,0 +1,33 @@
+{
+  // Keys live in simple_pos/dart_defines.json (gitignored), not here.
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "simple_pos (Chrome)",
+      "type": "dart",
+      "request": "launch",
+      "cwd": "simple_pos",
+      "program": "lib/main.dart",
+      "deviceId": "chrome",
+      "toolArgs": ["--dart-define-from-file=dart_defines.json"]
+    },
+    {
+      "name": "simple_pos (pick device)",
+      "type": "dart",
+      "request": "launch",
+      "cwd": "simple_pos",
+      "program": "lib/main.dart",
+      "toolArgs": ["--dart-define-from-file=dart_defines.json"]
+    },
+    {
+      // The phone scanner app; reuses the POS's keys file.
+      "name": "pos_scanner (Chrome)",
+      "type": "dart",
+      "request": "launch",
+      "cwd": "pos_scanner",
+      "program": "lib/main.dart",
+      "deviceId": "chrome",
+      "toolArgs": ["--dart-define-from-file=../simple_pos/dart_defines.json"]
+    }
+  ]
+}

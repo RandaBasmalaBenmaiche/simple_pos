@@ -231,3 +231,85 @@ with check (true);
 
 grant all on public.product_aliases to authenticated;
 
+
+
+-- ---------------------------------------------------------------------------
+-- Incremental sync (2026-12): server_updated_at
+--
+-- The app pulls only rows written since its last pull, using this column as
+-- the watermark. It is set by the server on every insert/update, so it does
+-- not depend on device clocks (the client-written updated_at still decides
+-- which edit wins). Until this migration runs, the app falls back to full
+-- (paged) pulls. Safe to re-run.
+-- ---------------------------------------------------------------------------
+
+create or replace function public.set_server_updated_at()
+returns trigger
+language plpgsql
+as $$
+begin
+  new.server_updated_at := now();
+  return new;
+end;
+$$;
+
+do $$
+declare
+  t text;
+begin
+  foreach t in array array[
+    'stores', 'stock', 'customers', 'debt_payments',
+    'invoices', 'invoice_items', 'notifications', 'product_aliases'
+  ]
+  loop
+    execute format(
+      'alter table public.%I add column if not exists server_updated_at timestamptz not null default now()',
+      t);
+    execute format(
+      'drop trigger if exists %I on public.%I',
+      t || '_set_server_updated_at', t);
+    execute format(
+      'create trigger %I before insert or update on public.%I '
+      'for each row execute function public.set_server_updated_at()',
+      t || '_set_server_updated_at', t);
+    execute format(
+      'create index if not exists %I on public.%I (server_updated_at, sync_id)',
+      'idx_' || t || '_server_updated_at', t);
+  end loop;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Product enable/disable flag (2026-12): stock.is_active
+--
+-- 1 = active, 0 = disabled. Disabled products are left out of the low /
+-- out-of-stock reports and alerts but can still be sold. The app sends this
+-- column with every stock row, so RUN THIS BEFORE USING THE APP VERSION THAT
+-- HAS THE FLAG, or stock uploads fail. Safe to re-run.
+-- ---------------------------------------------------------------------------
+
+alter table public.stock add column if not exists is_active integer not null default 1;
+
+
+-- ---------------------------------------------------------------------------
+-- POS API over Realtime (2026-12): the phone scanner app talks to an open POS
+-- through private Realtime channels named "pos-api:<store id>" (broadcast +
+-- presence). These policies let signed-in users, and only them, join those
+-- channels. Also turn OFF "Allow public access" in the Supabase dashboard
+-- (Realtime -> Settings) so channels can't be used with the anon key alone.
+-- Safe to re-run.
+-- ---------------------------------------------------------------------------
+
+drop policy if exists "pos api: authenticated can receive" on realtime.messages;
+create policy "pos api: authenticated can receive"
+  on realtime.messages
+  for select
+  to authenticated
+  using (realtime.topic() like 'pos-api:%');
+
+drop policy if exists "pos api: authenticated can send" on realtime.messages;
+create policy "pos api: authenticated can send"
+  on realtime.messages
+  for insert
+  to authenticated
+  with check (realtime.topic() like 'pos-api:%');

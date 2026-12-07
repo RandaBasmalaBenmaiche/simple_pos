@@ -1,6 +1,7 @@
 import 'package:bloc/bloc.dart';
 import 'package:simple_pos/services/local_database/model/tablenotifications.dart';
 import 'package:simple_pos/services/local_database/model/tablestock.dart';
+import 'package:simple_pos/services/utils/log.dart';
 
 enum NotificationSeverity { yellow, red, none }
 enum NotificationType { stock, system }
@@ -135,13 +136,13 @@ class NotificationCubit extends Cubit<NotificationState> {
 
       emit(NotificationState(notifications: notifications, isLoading: false));
     } catch (e) {
-      print('Error refreshing notifications: $e');
+      logDebug('Error refreshing notifications: $e');
       emit(state.copyWith(isLoading: false));
     }
   }
 
   Future<void> markAsSeen(int notificationId) async {
-    print('NotificationCubit: markAsSeen called for ID: $notificationId');
+    logDebug('NotificationCubit: markAsSeen called for ID: $notificationId');
 
     final updatedList = state.notifications.map((n) {
       if (n.id == notificationId) {
@@ -156,7 +157,7 @@ class NotificationCubit extends Cubit<NotificationState> {
       final notificationTable = DNotificationTable();
       await notificationTable.markAsSeen(notificationId);
     } catch (e) {
-      print('Error persisting markAsSeen: $e');
+      logDebug('Error persisting markAsSeen: $e');
     }
   }
 }

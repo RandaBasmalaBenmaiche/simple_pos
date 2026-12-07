@@ -29,10 +29,30 @@ class AutoCompleteInputField extends StatefulWidget {
 }
 
 class _AutoCompleteInputFieldState extends State<AutoCompleteInputField> {
+  // Built once instead of on every build.
+  static final _alphanumericFormatter =
+      FilteringTextInputFormatter.allow(RegExp(r"[a-zA-Z0-9؀-ۿ ]"));
+  static final _digitsFormatter =
+      FilteringTextInputFormatter.allow(RegExp(r"[0-9]"));
+
   TextEditingController? _autocompleteController;
   FocusNode? _autocompleteFocusNode;
   bool _syncingFromExternal = false;
   bool _syncingToExternal = false;
+
+  /// [AutoCompleteInputField.suggestions] lower-cased once per list, not
+  /// once per suggestion per keystroke.
+  List<String> _lowerSuggestions = const [];
+  List<String>? _lowerSuggestionsSource;
+
+  List<String> get _lowercasedSuggestions {
+    if (!identical(_lowerSuggestionsSource, widget.suggestions)) {
+      _lowerSuggestionsSource = widget.suggestions;
+      _lowerSuggestions =
+          widget.suggestions.map((option) => option.toLowerCase()).toList();
+    }
+    return _lowerSuggestions;
+  }
 
   @override
   void initState() {
@@ -107,11 +127,8 @@ class _AutoCompleteInputFieldState extends State<AutoCompleteInputField> {
 
   @override
   Widget build(BuildContext context) {
-    final textFormatter = FilteringTextInputFormatter.allow(
-      widget.isAlphanumeric
-          ? RegExp(r"[a-zA-Z0-9\u0600-\u06FF ]")
-          : RegExp(r"[0-9]"),
-    );
+    final textFormatter =
+        widget.isAlphanumeric ? _alphanumericFormatter : _digitsFormatter;
 
     final field = Autocomplete<String>(
       initialValue: widget.controller.value,
@@ -121,9 +138,12 @@ class _AutoCompleteInputFieldState extends State<AutoCompleteInputField> {
           return const Iterable<String>.empty();
         }
 
-        return widget.suggestions.where((option) {
-          return option.toLowerCase().contains(query);
-        });
+        final suggestions = widget.suggestions;
+        final lowercased = _lowercasedSuggestions;
+        return [
+          for (var i = 0; i < suggestions.length; i++)
+            if (lowercased[i].contains(query)) suggestions[i],
+        ];
       },
       onSelected: (String selection) {
         widget.controller.value = TextEditingValue(

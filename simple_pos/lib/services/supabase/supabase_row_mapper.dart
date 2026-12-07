@@ -1,9 +1,15 @@
 class SupabaseRowMapper {
+  /// Set by a Postgres trigger and only used to page incremental pulls; it
+  /// never belongs in local rows or in uploads.
+  static const String serverOnlyColumn = 'server_updated_at';
+
   static Map<String, dynamic> toRemote(
     String table,
     Map<String, dynamic> local,
   ) {
-    final normalized = Map<String, dynamic>.from(local)..remove('id');
+    final normalized = Map<String, dynamic>.from(local)
+      ..remove('id')
+      ..remove(serverOnlyColumn);
 
     switch (table) {
       case 'stock':
@@ -34,8 +40,9 @@ class SupabaseRowMapper {
 
   static Map<String, dynamic> fromRemote(
     String table,
-    Map<String, dynamic> remote,
+    Map<String, dynamic> rawRemote,
   ) {
+    final remote = Map<String, dynamic>.from(rawRemote)..remove(serverOnlyColumn);
     switch (table) {
       case 'stock':
         return {

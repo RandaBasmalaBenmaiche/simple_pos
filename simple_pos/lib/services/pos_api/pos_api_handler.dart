@@ -1,0 +1,236 @@
+import 'dart:collection';
+
+import '../local_database/model/tablestock.dart';
+import '../utils/log.dart';
+import 'pos_api_protocol.dart';
+
+/// Adds [quantity] of the product with barcode [code] to the open checkout's
+/// cart. Returns `{name, price, cart_quantity}`; throws [PosApiException]
+/// (e.g. not found, insufficient stock).
+typedef CartAddCallback = Future<Map<String, dynamic>> Function(
+  String code,
+  int quantity,
+);
+
+/// Executes POS API requests against the local database. Transport-free (the
+/// Realtime channel lives in PosApiServer), so it can be tested directly.
+///
+/// Requests come from other devices, so every input is validated, and a
+/// repeated request id (a client retrying) returns the first answer instead
+/// of running twice.
+class PosApiHandler {
+  PosApiHandler({
+    required this.stationId,
+    required this.label,
+    required this.storeId,
+    DStockTable? stockTable,
+  }) : _stock = stockTable ?? DStockTable();
+
+  final String stationId;
+  String label;
+  int storeId;
+
+  /// Set by the checkout page while it is open; null otherwise.
+  CartAddCallback? cartAdd;
+
+  final DStockTable _stock;
+
+  static const int _rememberedRequests = 200;
+  final LinkedHashMap<String, Future<Map<String, dynamic>>> _recent =
+      LinkedHashMap();
+
+  bool get checkoutOpen => cartAdd != null;
+
+  Map<String, dynamic> get stationInfo => {
+        'station_id': stationId,
+        'label': label,
+        'store_id': storeId,
+        'checkout_open': checkoutOpen,
+      };
+
+  /// Answers [request] (`{id, type, payload, store_id?}`) with
+  /// `{id, ok: true, data}` or `{id, ok: false, error_code, message}`.
+  Future<Map<String, dynamic>> handle(Map<String, dynamic> request) {
+    final id = request['id']?.toString() ?? '';
+    if (id.isEmpty) {
+      return Future.value(_error('', PosApiErrors.invalid, 'طلب بدون معرّف'));
+    }
+    final previous = _recent[id];
+    if (previous != null) return previous;
+
+    final response = _run(id, request);
+    _recent[id] = response;
+    while (_recent.length > _rememberedRequests) {
+      _recent.remove(_recent.keys.first);
+    }
+    return response;
+  }
+
+  Future<Map<String, dynamic>> _run(String id, Map<String, dynamic> request) async {
+    try {
+      final requestStore = request['store_id'];
+      if (requestStore != null && requestStore.toString() != storeId.toString()) {
+        throw const PosApiException(PosApiErrors.wrongStore, 'هذه النقطة تعمل على متجر آخر');
+      }
+      final payload = request['payload'] is Map
+          ? Map<String, dynamic>.from(request['payload'] as Map)
+          : <String, dynamic>{};
+      final data = await _dispatch(request['type']?.toString() ?? '', payload);
+      return {'id': id, 'ok': true, 'data': data};
+    } on PosApiException catch (e) {
+      return _error(id, e.code, e.message);
+    } catch (e, stack) {
+      logDebug('POS API request $id failed: $e\n$stack');
+      return _error(id, PosApiErrors.internal, 'حدث خطأ في نقطة البيع');
+    }
+  }
+
+  Future<Map<String, dynamic>> _dispatch(String type, Map<String, dynamic> payload) {
+    switch (type) {
+      case PosApiRequests.ping:
+        return Future.value(stationInfo);
+      case PosApiRequests.lookup:
+        return _lookup(payload);
+      case PosApiRequests.cartAdd:
+        return _cartAdd(payload);
+      case PosApiRequests.createProduct:
+        return _createProduct(payload);
+      case PosApiRequests.addStock:
+        return _addStock(payload);
+      default:
+        throw PosApiException(PosApiErrors.unknownType, 'نوع طلب غير معروف: $type');
+    }
+  }
+
+  Future<Map<String, dynamic>> _lookup(Map<String, dynamic> payload) async {
+    final product = await _stock.getProductByCode(_code(payload), storeId);
+    return {
+      'found': product != null,
+      if (product != null) 'product': publicProduct(product),
+    };
+  }
+
+  Future<Map<String, dynamic>> _cartAdd(Map<String, dynamic> payload) {
+    final callback = cartAdd;
+    if (callback == null) {
+      throw const PosApiException(
+        PosApiErrors.checkoutClosed,
+        'صفحة البيع غير مفتوحة على نقطة البيع',
+      );
+    }
+    final quantity = _number(payload['quantity'], field: 'الكمية', fallback: 1);
+    if (quantity < 1 || quantity != quantity.roundToDouble()) {
+      throw const PosApiException(PosApiErrors.invalid, 'الكمية يجب أن تكون عدداً صحيحاً موجباً');
+    }
+    return callback(_code(payload), quantity.toInt());
+  }
+
+  Future<Map<String, dynamic>> _createProduct(Map<String, dynamic> payload) async {
+    final name = payload['name']?.toString().trim() ?? '';
+    if (name.isEmpty) {
+      throw const PosApiException(PosApiErrors.invalid, 'اسم المنتج مطلوب');
+    }
+    final code = payload['code']?.toString().trim() ?? '';
+    if (code.isNotEmpty && !RegExp(r'^[0-9A-Za-z\-]{1,64}$').hasMatch(code)) {
+      throw const PosApiException(PosApiErrors.invalid, 'الكود غير صالح');
+    }
+    final price = _number(payload['price'], field: 'سعر البيع', fallback: 0);
+    final buyingPrice = _number(payload['buying_price'], field: 'سعر الشراء', fallback: 0);
+    final quantity = _number(payload['quantity'], field: 'الكمية', fallback: 0);
+    final minStock = _number(payload['min_stock'], field: 'الحد الأدنى', fallback: 0);
+    if (price < 0 || buyingPrice < 0 || quantity < 0 || minStock < 0) {
+      throw const PosApiException(PosApiErrors.invalid, 'القيم لا يمكن أن تكون سالبة');
+    }
+
+    if (code.isNotEmpty) {
+      final existing = await _stock.getProductByCode(code, storeId);
+      if (existing != null) {
+        throw PosApiException(
+          PosApiErrors.alreadyExists,
+          'يوجد منتج بهذا الكود: ${existing['productName']}',
+        );
+      }
+    }
+
+    final id = await _stock.insertProduct(
+      storeId: storeId,
+      name: name,
+      price: _plain(price),
+      buyingPrice: _plain(buyingPrice),
+      codeBar: code,
+      quantity: _plain(quantity),
+      minStock: minStock.round(),
+    );
+    final product = id == null ? null : await _stock.getProductById(id);
+    if (product == null) {
+      throw const PosApiException(PosApiErrors.internal, 'تعذر إنشاء المنتج');
+    }
+    return {'product': publicProduct(product)};
+  }
+
+  Future<Map<String, dynamic>> _addStock(Map<String, dynamic> payload) async {
+    final amount = _number(payload['quantity'], field: 'الكمية');
+    if (amount <= 0) {
+      throw const PosApiException(PosApiErrors.invalid, 'الكمية يجب أن تكون أكبر من صفر');
+    }
+    final product = await _stock.getProductByCode(_code(payload), storeId);
+    if (product == null) {
+      throw const PosApiException(PosApiErrors.notFound, 'المنتج غير موجود');
+    }
+    final id = product['id'] as int;
+    final ok = await _stock.updateStockAndMinStock(id: id, addAmount: amount);
+    final updated = ok ? await _stock.getProductById(id) : null;
+    if (updated == null) {
+      throw const PosApiException(PosApiErrors.internal, 'تعذر تحديث الكمية');
+    }
+    return {'product': publicProduct(updated)};
+  }
+
+  /// The fields of a product a client needs (no sync metadata).
+  static Map<String, dynamic> publicProduct(Map<String, dynamic> product) {
+    double number(Object? v) => double.tryParse(v?.toString() ?? '') ?? 0;
+    return {
+      'id': product['id'],
+      'name': product['productName']?.toString() ?? '',
+      'code': product['productCodeBar']?.toString() ?? '',
+      'price': number(product['productPrice']),
+      'buying_price': number(product['productBuyingPrice']),
+      'quantity': number(product['productQuantity']),
+      'min_stock': product['min_stock'] as int? ?? 0,
+      'is_active': isProductActive(product),
+    };
+  }
+
+  static String _code(Map<String, dynamic> payload) {
+    final code = payload['code']?.toString().trim() ?? '';
+    if (code.isEmpty) {
+      throw const PosApiException(PosApiErrors.invalid, 'الكود مطلوب');
+    }
+    return code;
+  }
+
+  static double _number(Object? value, {required String field, double? fallback}) {
+    if (value == null || value.toString().trim().isEmpty) {
+      if (fallback != null) return fallback;
+      throw PosApiException(PosApiErrors.invalid, '$field مطلوب');
+    }
+    final parsed = value is num
+        ? value.toDouble()
+        : double.tryParse(value.toString().trim().replaceAll(',', '.'));
+    if (parsed == null || parsed.isNaN || parsed.isInfinite) {
+      throw PosApiException(PosApiErrors.invalid, '$field غير صالح');
+    }
+    return parsed;
+  }
+
+  /// Numbers are stored as strings; whole numbers without ".0".
+  static String _plain(double value) =>
+      value == value.roundToDouble() ? value.toInt().toString() : value.toString();
+
+  static Map<String, dynamic> _error(String id, String code, String message) => {
+        'id': id,
+        'ok': false,
+        'error_code': code,
+        'message': message,
+      };
+}

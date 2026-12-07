@@ -1,6 +1,6 @@
 import '../dbFactory.dart';
 import '../../sync/sync_service.dart';
-import '../../supabase/web_runtime.dart';
+import 'package:simple_pos/services/utils/log.dart';
 
 class DCustomersTable {
   DCustomersTable();
@@ -27,16 +27,10 @@ class DCustomersTable {
         await DBfactory.queueUpsert(txn, table: 'customers', record: record);
         return id;
       });
-      if (id != null) {
-        if (useSupabaseWeb) {
-          await SyncService.instance.flush();
-        } else {
-          SyncService.instance.scheduleSync();
-        }
-      }
+      SyncService.instance.scheduleSync();
       return id;
     } catch (e, stacktrace) {
-      print('$e --> $stacktrace');
+      logDebug('$e --> $stacktrace');
       return null;
     }
   }
@@ -44,15 +38,22 @@ class DCustomersTable {
   Future<List<Map<String, dynamic>>> getCustomers(int storeId) async {
     try {
       final db = await DBfactory.getDatabase();
-      final snapshots = await DBfactory.customersStore.find(db);
-      final customers = snapshots
+      final snapshots = await DBfactory.customersStore.find(
+        db,
+        finder: Finder(
+          // Same rule as _normalize: a non-int store_id counts as 0.
+          filter: Filter.custom((raw) {
+            final rawStore = raw['store_id'];
+            return (rawStore is int ? rawStore : 0) == storeId;
+          }),
+        ),
+      );
+      return snapshots
           .map((snapshot) => _normalize(snapshot.key, snapshot.value))
-          .where((customer) => customer['store_id'] == storeId)
           .toList()
         ..sort((a, b) => (b['id'] as int).compareTo(a['id'] as int));
-      return customers;
     } catch (e, stacktrace) {
-      print('$e --> $stacktrace');
+      logDebug('$e --> $stacktrace');
       return [];
     }
   }
@@ -64,7 +65,7 @@ class DCustomersTable {
       if (record == null) return null;
       return _normalize(id, record);
     } catch (e, stacktrace) {
-      print('$e --> $stacktrace');
+      logDebug('$e --> $stacktrace');
       return null;
     }
   }
@@ -72,14 +73,13 @@ class DCustomersTable {
   Future<int> getNextCustomerId() async {
     try {
       final db = await DBfactory.getDatabase();
-      final snapshots = await DBfactory.customersStore.find(db);
-      if (snapshots.isEmpty) return 1;
-      final maxId = snapshots
-          .map((snapshot) => snapshot.key)
-          .fold<int>(0, (prev, id) => id > prev ? id : prev);
+      var maxId = 0;
+      await DBfactory.customersStore.forEachRaw(db, (key, _) {
+        if (key > maxId) maxId = key;
+      });
       return maxId + 1;
     } catch (e, stacktrace) {
-      print('$e --> $stacktrace');
+      logDebug('$e --> $stacktrace');
       return 1;
     }
   }
@@ -114,16 +114,10 @@ class DCustomersTable {
         await DBfactory.queueUpsert(txn, table: 'customers', record: record);
         return true;
       });
-      if (updated) {
-        if (useSupabaseWeb) {
-          await SyncService.instance.flush();
-        } else {
-          SyncService.instance.scheduleSync();
-        }
-      }
+      if (updated) SyncService.instance.scheduleSync();
       return updated;
     } catch (e, stacktrace) {
-      print('$e --> $stacktrace');
+      logDebug('$e --> $stacktrace');
       return false;
     }
   }
@@ -143,7 +137,7 @@ class DCustomersTable {
           .toList()
         ..sort((a, b) => (b['id'] as int).compareTo(a['id'] as int));
     } catch (e, stacktrace) {
-      print('$e --> $stacktrace');
+      logDebug('$e --> $stacktrace');
       return [];
     }
   }
@@ -167,16 +161,10 @@ class DCustomersTable {
         );
         return true;
       });
-      if (deleted) {
-        if (useSupabaseWeb) {
-          await SyncService.instance.flush();
-        } else {
-          SyncService.instance.scheduleSync();
-        }
-      }
+      if (deleted) SyncService.instance.scheduleSync();
       return deleted;
     } catch (e, stacktrace) {
-      print('$e --> $stacktrace');
+      logDebug('$e --> $stacktrace');
       return false;
     }
   }

@@ -3,109 +3,17 @@ import 'package:flutter/material.dart';
 import 'package:simple_pos/components/scrollArrowButtons.dart';
 import 'package:simple_pos/components/myAppBar.dart';
 import 'package:simple_pos/components/pin_dialog.dart';
+import 'package:simple_pos/components/dispose_with.dart';
 import 'package:simple_pos/components/voided_chip.dart';
 import 'package:simple_pos/services/transactions/local_sale_service.dart';
 import 'package:simple_pos/services/formatters/display_formatters.dart';
 import 'package:simple_pos/services/local_database/model/tableinvoice.dart';
 import 'package:simple_pos/services/cubits/storeCubit.dart';
-import 'package:simple_pos/services/supabase/web_realtime_service.dart';
-import 'package:simple_pos/services/supabase/web_runtime.dart';
+import 'package:simple_pos/services/sync/sync_service.dart';
 import 'package:simple_pos/styles/my_colors.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:intl/intl.dart';
-import 'package:pdf/pdf.dart';
-import 'package:printing/printing.dart';
-import 'package:pdf/widgets.dart' as pw;
-import 'package:flutter/services.dart' show rootBundle;
-
-// ✅ Generate Invoice PDF safely with mirrored columns
-Future<pw.Document> generateInvoicePdf(
-  Map<String, dynamic> invoice,
-  List<Map<String, dynamic>> items,
-) async {
-  final pdf = pw.Document();
-
-  // Load Arabic font
-  final fontData = await rootBundle.load("assets/fonts/NotoNaskhArabic-VariableFont_wght.ttf");
-  final ttf = pw.Font.ttf(fontData);
-
-  // ✅ Safely parse date
-  final String dateString = invoice['date']?.toString() ?? '';
-  final DateTime parsedDate = DateTime.tryParse(dateString) ?? DateTime.now();
-  final String formattedDate = DateFormat('yyyy-MM-dd – kk:mm').format(parsedDate);
-
-  pdf.addPage(
-    pw.MultiPage(
-      textDirection: pw.TextDirection.rtl,
-      build: (pw.Context context) => [
-        pw.Column(
-          crossAxisAlignment: pw.CrossAxisAlignment.start,
-          children: [
-            pw.Text(
-              "وصل رقم ${invoice['id'].toString().padLeft(2, '0') }",
-              style: pw.TextStyle(font: ttf, fontSize: 24, fontWeight: pw.FontWeight.bold),
-            ),
-            if (isInvoiceVoided(invoice))
-              pw.Text(
-                "فاتورة ملغاة",
-                style: pw.TextStyle(font: ttf, fontSize: 18, color: PdfColors.red, fontWeight: pw.FontWeight.bold),
-              ),
-            pw.SizedBox(height: 10),
-            pw.Text("التاريخ: $formattedDate", style: pw.TextStyle(font: ttf)),
-            pw.Text("الزبون: ${invoice['customer_name'] ?? 'زائر'}", style: pw.TextStyle(font: ttf)),
-            // ✅ Display total debt
-            pw.Text(
-              "إجمالي الدين: ${(double.tryParse(invoice['total_debt_customer']?.toString() ?? '') ?? 0.0).toStringAsFixed(2)} دج",
-              style: pw.TextStyle(font: ttf),
-            ),
-            pw.SizedBox(height: 20),
-
-            // ✅ Table with mirrored headers and rows
-            pw.Table.fromTextArray(
-              headers: ["المجموع", "السعر", "الكمية", "المنتج", "رقم"], // ✅ Reverse order
-              data: List.generate(items.length, (i) {
-                final item = items[i];
-                final productName = item['productName'] ?? 'غير محدد';
-                final quantity = DisplayFormatters.quantity(item['quantity']);
-                final price = DisplayFormatters.price(item['price']);
-                final total = DisplayFormatters.price(item['totalPrice']);
-
-                return [
-                  total,
-                  price,
-                  quantity,
-                  productName,
-                  (i + 1).toString().padLeft(2, '0') // ✅ Serial number
-                ];
-              }),
-              headerStyle: pw.TextStyle(font: ttf, fontWeight: pw.FontWeight.bold),
-              cellStyle: pw.TextStyle(font: ttf),
-              cellAlignment: pw.Alignment.center,
-              border: pw.TableBorder.all(width: 0.5),
-            ),
-
-            pw.SizedBox(height: 20),
-
-            pw.Row(
-              mainAxisAlignment: pw.MainAxisAlignment.end,
-              children: [
-                pw.Text(
-                  "المجموع: ${(double.tryParse(invoice['total']?.toString() ?? '') ?? 0.0).toStringAsFixed(2)} دج",
-                  style: pw.TextStyle(font: ttf, fontSize: 16, fontWeight: pw.FontWeight.bold),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ],
-    ),
-  );
-
-  return pdf;
-}
-
-
-
+import 'package:simple_pos/services/pdf/pdf_documents.dart' deferred as pdf_documents;
 
 class POSPageHistorique extends StatefulWidget {
   const POSPageHistorique({Key? key}) : super(key: key);
@@ -132,12 +40,23 @@ class _POSPageHistoriqueState extends State<POSPageHistorique> {
   List<int> months = [];
   List<int> days = [];
 
+  /// Items per invoice id, fetched once per expansion and reused across
+  /// rebuilds (each search keystroke used to refetch every open invoice).
+  final Map<int, Future<List<Map<String, dynamic>>>> _itemsByInvoice = {};
+
+  Future<List<Map<String, dynamic>>> _itemsOf(int invoiceId) =>
+      _itemsByInvoice.putIfAbsent(
+        invoiceId,
+        () => DInvoiceItemsTable().getItemsByInvoiceId(invoiceId),
+      );
+
   Future<void> _loadInvoices(int store) async {
     final data = await DInvoiceTable().getInvoices(store);
     if (!mounted) return;
     setState(() {
       All_invoices = data;
       invoices = data;
+      _itemsByInvoice.clear();
       _generateDateFilters();
     });
   }
@@ -148,7 +67,7 @@ class _POSPageHistoriqueState extends State<POSPageHistorique> {
     final Set<int> daySet = {};
 
     for (var item in All_invoices) {
-      final date = DateTime.tryParse(item['date']?.toString() ?? '');
+      final date = DateTime.tryParse(item['date']?.toString() ?? '')?.toLocal();
       if (date != null) {
         yearSet.add(date.year);
         monthSet.add(date.month);
@@ -164,7 +83,7 @@ class _POSPageHistoriqueState extends State<POSPageHistorique> {
   void _filterByDate() {
     setState(() {
       invoices = All_invoices.where((item) {
-        final date = DateTime.tryParse(item['date']?.toString() ?? '');
+        final date = DateTime.tryParse(item['date']?.toString() ?? '')?.toLocal();
         if (date == null) return false;
 
         // Normalize dates to compare only date portions (ignore time)
@@ -241,16 +160,13 @@ class _POSPageHistoriqueState extends State<POSPageHistorique> {
     final currentStoreId = BlocProvider.of<StoreCubit>(context, listen: false).state;
     _loadInvoices(currentStoreId);
     searchController.addListener(_onSearchChanged);
-    if (useSupabaseWeb) {
-      _realtimeSub = WebRealtimeService.instance.changes.listen((tables) {
-        if ((tables.contains('invoices') ||
-                tables.contains('invoice_items')) &&
-            mounted) {
-          final store = BlocProvider.of<StoreCubit>(context, listen: false).state;
-          _loadInvoices(store);
-        }
-      });
-    }
+    _realtimeSub = SyncService.instance.changes.listen((tables) {
+      if ((tables.contains('invoices') || tables.contains('invoice_items')) &&
+          mounted) {
+        final store = BlocProvider.of<StoreCubit>(context, listen: false).state;
+        _loadInvoices(store);
+      }
+    });
   }
 
   @override
@@ -393,7 +309,9 @@ class _POSPageHistoriqueState extends State<POSPageHistorique> {
 
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
+      builder: (dialogContext) => DisposeWith(
+        onDispose: debtController.dispose,
+        child: AlertDialog(
         title: Text("إلغاء الفاتورة رقم ${invoice['id']}"),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -437,10 +355,12 @@ class _POSPageHistoriqueState extends State<POSPageHistorique> {
           ),
         ],
       ),
+      ),
     );
 
+    // Read before the dialog finishes closing (the controller is disposed
+    // then, by DisposeWith).
     final manualDebt = double.tryParse(debtController.text.trim().replaceAll(',', '.'));
-    debtController.dispose();
     if (confirmed != true || !mounted) return;
 
     try {
@@ -523,7 +443,7 @@ class _POSPageHistoriqueState extends State<POSPageHistorique> {
                           ),
                           children: [
                             FutureBuilder<List<Map<String, dynamic>>>(
-                              future: DInvoiceItemsTable().getItemsByInvoiceId(invoice['id']),
+                              future: _itemsOf(invoice['id'] as int),
                               builder: (context, snapshot) {
                                 if (!snapshot.hasData) {
                                   return const Padding(
@@ -559,8 +479,8 @@ class _POSPageHistoriqueState extends State<POSPageHistorique> {
                                       children: [
                                         ElevatedButton.icon(
                                           onPressed: () async {
-                                            final pdf = await generateInvoicePdf(invoice, items);
-                                            await Printing.layoutPdf(onLayout: (PdfPageFormat format) async => pdf.save());
+                                            await pdf_documents.loadLibrary();
+                                            await pdf_documents.printInvoice(invoice, items);
                                           },
                                           icon: const Icon(Icons.picture_as_pdf),
                                           label: const Text("حفظ PDF"),

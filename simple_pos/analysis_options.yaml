@@ -1,1 +1,11 @@
 include: package:flutter_lints/flutter.yaml
+
+linter:
+  rules:
+    # Logging goes through logDebug (lib/services/utils/log.dart), which is
+    # silent in release builds.
+    avoid_print: true
+    # const widgets are built once and skipped on rebuilds.
+    prefer_const_constructors: true
+    prefer_const_literals_to_create_immutables: true
+    prefer_const_declarations: true

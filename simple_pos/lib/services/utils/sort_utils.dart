@@ -5,6 +5,41 @@ enum SortMode { arabic, latin }
 /// Sort order (ascending or descending)
 enum SortOrder { ascending, descending }
 
+// Compiled once (they used to be rebuilt on every call, i.e. several times
+// per comparison while sorting).
+final RegExp _arabicCharPattern = RegExp(r'[ء-ي٠-٩]');
+final RegExp _nonArabicCharPattern = RegExp(r'[^ء-ي٠-٩]');
+final RegExp _arabicDiacriticsPattern = RegExp(r'[ً-ٰٟ]');
+final RegExp _latinCharPattern = RegExp(r'[a-zA-ZÀ-ÿ]');
+final RegExp _digitPattern = RegExp(r'[0-9]');
+final RegExp _leadingNumberPattern = RegExp(r'^(\d+)');
+final RegExp _specialFirstCharPattern =
+    RegExp(r'[^a-zA-Zء-ي٠-٩0-9]');
+final RegExp _leadingSpecialCharsPattern = RegExp(r'^[^a-zA-Zء-ي0-9]+');
+
+String _nameOf(Map<String, dynamic> product) =>
+    product['productName']?.toString() ?? '';
+
+/// Sorts [products] by a key computed once per product (decorate, sort,
+/// undecorate). The comparison rules are unchanged; before, every comparison
+/// recomputed both names' normalized forms (~130 string passes per Latin
+/// comparison), and search boxes re-sort on every keystroke.
+List<Map<String, dynamic>> _sortByKey<K>(
+  List<Map<String, dynamic>> products,
+  K Function(String name) keyOf,
+  int Function(K a, K b) compare,
+  SortOrder order,
+) {
+  final decorated = [
+    for (final product in products) (product: product, key: keyOf(_nameOf(product))),
+  ];
+  decorated.sort((a, b) {
+    final result = compare(a.key, b.key);
+    return order == SortOrder.ascending ? result : -result;
+  });
+  return [for (final entry in decorated) entry.product];
+}
+
 /// Sort products by name using Arabic alphabetical order
 /// Handles Arabic Unicode correctly, ignores diacritics, stable ordering for mixed Arabic/Latin names
 /// Items without Arabic characters go to the BOTTOM of the list
@@ -17,38 +52,22 @@ List<Map<String, dynamic>> sortProductsArabic(
   final withoutArabic = <Map<String, dynamic>>[];
 
   for (var product in products) {
-    final name = product['productName']?.toString() ?? '';
-    if (_hasArabicCharacters(name)) {
+    if (_hasArabicCharacters(_nameOf(product))) {
       withArabic.add(product);
     } else {
       withoutArabic.add(product);
     }
   }
 
-  // Sort items with Arabic
-  withArabic.sort((a, b) {
-    final nameA = a['productName']?.toString() ?? '';
-    final nameB = b['productName']?.toString() ?? '';
-    final result = _compareArabicNames(nameA, nameB);
-    return order == SortOrder.ascending ? result : -result;
-  });
-
-  // Sort items without Arabic (they go to bottom)
-  withoutArabic.sort((a, b) {
-    final nameA = a['productName']?.toString() ?? '';
-    final nameB = b['productName']?.toString() ?? '';
-    final result = _compareLatinNames(nameA, nameB);
-    return order == SortOrder.ascending ? result : -result;
-  });
-
-  // Combine: items with Arabic first, then items without Arabic at bottom
-  return [...withArabic, ...withoutArabic];
+  // Items with Arabic first, then items without Arabic at the bottom.
+  return [
+    ..._sortByKey(withArabic, _arabicKeyOf, _compareArabicKeys, order),
+    ..._sortByKey(withoutArabic, _latinKeyOf, _compareLatinKeys, order),
+  ];
 }
 
 /// Check if text contains Arabic characters
-bool _hasArabicCharacters(String text) {
-  return RegExp(r'[\u0621-\u064A\u0660-\u0669]').hasMatch(text);
-}
+bool _hasArabicCharacters(String text) => _arabicCharPattern.hasMatch(text);
 
 /// Arabic alphabet order for proper sorting (standard alphabetical order - 28 letters)
 const String _arabicAlphabet = 'ابتثجحدخذرزسشصضطظعغفقكلمنهوي';
@@ -70,18 +89,27 @@ String _normalizeArabicForSort(String text) {
       .replaceAll('ة', 'ه'); // Ta marbuta as ha
 }
 
+/// Precomputed form of a name for Arabic ordering.
+typedef _ArabicKey = ({
+  /// The name's Arabic letters only, hamza variants normalized.
+  String letters,
+
+  /// The full name without diacritics (fallback comparison).
+  String full,
+});
+
+_ArabicKey _arabicKeyOf(String name) {
+  final full = _removeArabicDiacritics(name);
+  return (
+    letters: _normalizeArabicForSort(_extractArabicChars(full)),
+    full: full,
+  );
+}
+
 /// Compare two Arabic names (internal comparison, assumes both have Arabic)
-int _compareArabicNames(String a, String b) {
-  final normalizedA = _removeArabicDiacritics(a);
-  final normalizedB = _removeArabicDiacritics(b);
-
-  // Extract Arabic characters for comparison
-  String arabicA = _extractArabicChars(normalizedA);
-  String arabicB = _extractArabicChars(normalizedB);
-
-  // Normalize hamza variations (أ, إ, آ all treated as ا)
-  arabicA = _normalizeArabicForSort(arabicA);
-  arabicB = _normalizeArabicForSort(arabicB);
+int _compareArabicKeys(_ArabicKey a, _ArabicKey b) {
+  final arabicA = a.letters;
+  final arabicB = b.letters;
 
   // If both have Arabic, compare Arabic parts character by character
   if (arabicA.isNotEmpty && arabicB.isNotEmpty) {
@@ -101,12 +129,12 @@ int _compareArabicNames(String a, String b) {
   }
 
   // Fallback to full string comparison
-  return normalizedA.compareTo(normalizedB);
+  return a.full.compareTo(b.full);
 }
 
 /// Extract Arabic characters from text
 String _extractArabicChars(String text) {
-  return text.replaceAll(RegExp(r'[^\u0621-\u064A\u0660-\u0669]'), '');
+  return text.replaceAll(_nonArabicCharPattern, '');
 }
 
 /// Sort products by name using Latin/French alphabetical order
@@ -121,47 +149,29 @@ List<Map<String, dynamic>> sortProductsLatin(
   final withoutLatin = <Map<String, dynamic>>[];
 
   for (var product in products) {
-    final name = product['productName']?.toString() ?? '';
-    if (_hasLatinCharacters(name)) {
+    if (_hasLatinCharacters(_nameOf(product))) {
       withLatin.add(product);
     } else {
       withoutLatin.add(product);
     }
   }
 
-  // Sort items with Latin/French
-  withLatin.sort((a, b) {
-    final nameA = a['productName']?.toString() ?? '';
-    final nameB = b['productName']?.toString() ?? '';
-    final result = _compareLatinNames(nameA, nameB);
-    return order == SortOrder.ascending ? result : -result;
-  });
-
-  // Sort items without Latin/French (they go to bottom)
-  withoutLatin.sort((a, b) {
-    final nameA = a['productName']?.toString() ?? '';
-    final nameB = b['productName']?.toString() ?? '';
-    final result = _compareArabicNames(nameA, nameB);
-    return order == SortOrder.ascending ? result : -result;
-  });
-
-  // Combine: items with Latin first, then items without Latin at bottom
-  return [...withLatin, ...withoutLatin];
+  // Items with Latin first, then items without Latin at the bottom.
+  return [
+    ..._sortByKey(withLatin, _latinKeyOf, _compareLatinKeys, order),
+    ..._sortByKey(withoutLatin, _arabicKeyOf, _compareArabicKeys, order),
+  ];
 }
 
 /// Check if text contains Latin characters
-bool _hasLatinCharacters(String text) {
-  return RegExp(r'[a-zA-Z\u00C0-\u00FF]').hasMatch(text);
-}
+bool _hasLatinCharacters(String text) => _latinCharPattern.hasMatch(text);
+
+/// Precomputed sort key of a name for Latin ordering.
+String _latinKeyOf(String name) =>
+    _createSortKey(_normalizeLatin(name), isArabic: false);
 
 /// Compare two Latin names (internal comparison, assumes both have Latin)
-int _compareLatinNames(String a, String b) {
-  final normalizedA = _normalizeLatin(a);
-  final normalizedB = _normalizeLatin(b);
-  final keyA = _createSortKey(normalizedA, isArabic: false);
-  final keyB = _createSortKey(normalizedB, isArabic: false);
-  return keyA.compareTo(keyB);
-}
+int _compareLatinKeys(String keyA, String keyB) => keyA.compareTo(keyB);
 
 /// Sort products by name using the specified sort mode and order
 List<Map<String, dynamic>> sortProducts(
@@ -178,7 +188,7 @@ List<Map<String, dynamic>> sortProducts(
 /// Remove Arabic diacritics (tashkeel) from text
 String _removeArabicDiacritics(String text) {
   // Arabic diacritics range: U+064B to U+065F, plus U+0670
-  return text.replaceAll(RegExp(r'[\u064B-\u065F\u0670]'), '');
+  return text.replaceAll(_arabicDiacriticsPattern, '');
 }
 
 /// Normalize Latin text by removing accents and converting to lowercase
@@ -226,9 +236,9 @@ String _createSortKey(String text, {required bool isArabic}) {
 
   // Check if starts with number
   final firstChar = trimmed[0];
-  if (RegExp(r'[0-9]').hasMatch(firstChar)) {
+  if (_digitPattern.hasMatch(firstChar)) {
     // Extract leading numbers and pad for proper numeric sorting
-    final numberMatch = RegExp(r'^(\d+)').firstMatch(trimmed);
+    final numberMatch = _leadingNumberPattern.firstMatch(trimmed);
     if (numberMatch != null) {
       final numStr = numberMatch.group(1)!;
       // Pad number to 10 digits for proper numeric sorting
@@ -239,9 +249,9 @@ String _createSortKey(String text, {required bool isArabic}) {
   }
 
   // Check if starts with special character
-  if (RegExp(r'[^a-zA-Z\u0621-\u064A\u0660-\u06690-9]').hasMatch(firstChar)) {
+  if (_specialFirstCharPattern.hasMatch(firstChar)) {
     // Strip leading special characters for sorting
-    final stripped = trimmed.replaceFirst(RegExp(r'^[^a-zA-Z\u0621-\u064A0-9]+'), '');
+    final stripped = trimmed.replaceFirst(_leadingSpecialCharsPattern, '');
     if (stripped.isNotEmpty) {
       return '!!!${_normalizeForSort(stripped, isArabic: isArabic)}';
     }

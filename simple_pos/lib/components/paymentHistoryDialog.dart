@@ -24,7 +24,7 @@ Future<void> showPaymentHistoryDialog(
                 return const Center(child: CircularProgressIndicator());
               }
               if (snapshot.hasError) {
-                return Center(child: Text("حدث خطأ في تحميل البيانات"));
+                return const Center(child: Text("حدث خطأ في تحميل البيانات"));
               }
               final payments = snapshot.data ?? [];
               if (payments.isEmpty) {
