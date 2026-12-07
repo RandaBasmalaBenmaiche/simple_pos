@@ -97,6 +97,13 @@ class PosApiHandler {
         return _createProduct(payload);
       case PosApiRequests.addStock:
         return _addStock(payload);
+      case 'broadcast':
+        // A client that sent the envelope unwrapped: the transport overwrote
+        // its type (see wrapEnvelope). Old cached scanner pages do this.
+        throw const PosApiException(
+          PosApiErrors.invalid,
+          'نسخة قديمة من الماسح: أعد تحميل صفحة الماسح على الهاتف',
+        );
       default:
         throw PosApiException(PosApiErrors.unknownType, 'نوع طلب غير معروف: $type');
     }

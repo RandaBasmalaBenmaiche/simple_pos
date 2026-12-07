@@ -122,7 +122,7 @@ class PosApiServer {
     final response = await handler.handle(envelope);
     await channel.sendBroadcastMessage(
       event: PosApiEvents.response,
-      payload: Map<String, dynamic>.from(response),
+      payload: wrapEnvelope(response),
     );
   }
 

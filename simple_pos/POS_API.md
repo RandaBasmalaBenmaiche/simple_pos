@@ -32,14 +32,16 @@ A client should track `{ "role": "scanner" }`, so the POS can show "phone scanne
 
 ## Requests and responses
 
-The client broadcasts event **`request`**:
+**Always send the envelope nested under a `payload` key** (`wrapEnvelope`): broadcast payload `{ "payload": <envelope> }`. supabase_flutter's `sendBroadcastMessage` writes `type: "broadcast"` and `event` into the top-level map, which would overwrite the envelope's own `type`; the POS answers such a flat request with `invalid`.
+
+The client broadcasts event **`request`** with this envelope:
 
 ```json
 { "id": "<unique per request, e.g. uuid>", "to": "<station_id>", "store_id": 1,
   "type": "lookup", "payload": { "code": "6130000000017" } }
 ```
 
-The addressed station broadcasts event **`response`**:
+The addressed station broadcasts event **`response`** (wrapped the same way):
 
 ```json
 { "id": "<same id>", "ok": true,  "data": { ... } }
@@ -50,7 +52,7 @@ The addressed station broadcasts event **`response`**:
 - **Retries are safe.** Resending the same `id` returns the first answer without running the request again.
 - `message` is Arabic text meant for the user.
 - `store_id` is optional. If it is sent and differs from the station's store, the answer is `wrong_store`.
-- Depending on the transport, the envelope can arrive nested under a `payload` key. Look for the map that has `id` (see `unwrapEnvelope`).
+- On receipt, look for the map that has `id`: it is one or two `payload` levels down depending on the transport (see `unwrapEnvelope`).
 
 ### Product object
 
@@ -108,10 +110,12 @@ channel
   });
 
 await channel.sendBroadcastMessage(event: 'request', payload: {
-  'id': const Uuid().v4(),
-  'to': stationId,
-  'store_id': 1,
-  'type': 'cart_add',
-  'payload': {'code': '6130000000017', 'quantity': 1},
+  'payload': {
+    'id': const Uuid().v4(),
+    'to': stationId,
+    'store_id': 1,
+    'type': 'cart_add',
+    'payload': {'code': '6130000000017', 'quantity': 1},
+  },
 });
 ```

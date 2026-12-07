@@ -143,6 +143,15 @@ Map<String, dynamic> buildRequest({
       'payload': payload,
     };
 
+/// The broadcast payload carrying [envelope]. supabase_flutter's
+/// `sendBroadcastMessage` writes `type: "broadcast"` and `event` into the map
+/// it is given, which would overwrite the envelope's own `type`, so the
+/// envelope always travels one level down, under `payload`
+/// ([unwrapEnvelope] finds it there).
+Map<String, dynamic> wrapEnvelope(Map<String, dynamic> envelope) => {
+      'payload': Map<String, dynamic>.from(envelope),
+    };
+
 /// The envelope inside a broadcast message: the message itself or nested
 /// under `payload`, depending on the transport.
 Map<String, dynamic>? unwrapEnvelope(Map<String, dynamic> message) {

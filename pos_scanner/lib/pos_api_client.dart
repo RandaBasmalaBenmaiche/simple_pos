@@ -99,7 +99,7 @@ class PosApiClient {
       for (var attempt = 0; attempt < 2; attempt++) {
         await channel.sendBroadcastMessage(
           event: PosApiEvents.request,
-          payload: Map<String, dynamic>.from(request),
+          payload: wrapEnvelope(request),
         );
         try {
           return await completer.future.timeout(const Duration(seconds: 7));

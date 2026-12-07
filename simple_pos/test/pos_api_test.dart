@@ -195,6 +195,27 @@ void main() {
     expect(noId['error_code'], PosApiErrors.invalid);
   });
 
+  test('a wrapped request keeps its type through the transport', () async {
+    final sent = wrapEnvelope({
+      'id': 'w1',
+      'to': 'station-a',
+      'store_id': 1,
+      'type': PosApiRequests.ping,
+      'payload': <String, dynamic>{},
+    });
+    // What supabase_flutter's sendBroadcastMessage does to the map.
+    sent['type'] = 'broadcast';
+    sent['event'] = PosApiEvents.request;
+
+    final envelope = unwrapEnvelope(sent)!;
+    expect(envelope['type'], PosApiRequests.ping);
+    expect((await handler.handle(envelope))['ok'], isTrue);
+
+    // A flat (unwrapped) request lost its type: refused with a clear message.
+    final flat = await handler.handle({'id': 'w2', 'type': 'broadcast'});
+    expect(flat['error_code'], PosApiErrors.invalid);
+  });
+
   test('unwrapEnvelope reads flat and nested broadcast payloads', () {
     final envelope = {'id': 'x', 'type': 'ping'};
     expect(unwrapEnvelope(envelope), envelope);

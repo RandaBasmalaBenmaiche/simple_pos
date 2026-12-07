@@ -44,6 +44,15 @@ class PosApiException implements Exception {
   String toString() => 'PosApiException($code): $message';
 }
 
+/// The broadcast payload carrying [envelope]. supabase_flutter's
+/// `sendBroadcastMessage` writes `type: "broadcast"` and `event` into the map
+/// it is given, which would overwrite the envelope's own `type`, so the
+/// envelope always travels one level down, under `payload`
+/// ([unwrapEnvelope] finds it there).
+Map<String, dynamic> wrapEnvelope(Map<String, dynamic> envelope) => {
+      'payload': Map<String, dynamic>.from(envelope),
+    };
+
 /// The request/response envelope inside a broadcast message. Depending on
 /// how a message was sent (websocket or REST fallback), the envelope may be
 /// the message itself or nested under `payload`; this finds it.

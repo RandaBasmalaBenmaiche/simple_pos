@@ -35,6 +35,23 @@ void main() {
       expect(unwrapEnvelope({'event': 'response'}), isNull);
     });
 
+    test('a wrapped envelope survives the transport adding type and event', () {
+      final request = buildRequest(
+        id: 'r1',
+        stationId: 'pos-a',
+        storeId: 1,
+        type: PosApiRequests.lookup,
+        payload: {'code': '123'},
+      );
+      final sent = wrapEnvelope(request);
+      // What supabase_flutter's sendBroadcastMessage does to the map.
+      sent['type'] = 'broadcast';
+      sent['event'] = PosApiEvents.request;
+      expect(unwrapEnvelope(sent), request);
+      // Delivered through the REST fallback, one level deeper.
+      expect(unwrapEnvelope({'type': 'broadcast', 'payload': sent}), request);
+    });
+
     test('a failed response keeps its error code and message', () {
       final result = PosApiResult.fromEnvelope({
         'id': 'r1',
