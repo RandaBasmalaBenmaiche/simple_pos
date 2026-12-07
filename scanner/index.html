@@ -1,5 +1,7 @@
 <!DOCTYPE html>
-<html lang="ar" dir="rtl">
+<!-- No dir="rtl" here: it pushes the camera preview (an HTML platform view)
+     off-screen. The app sets right-to-left itself (Directionality). -->
+<html lang="ar">
 <head>
   <!--
     If you are serving your web app in a path other than the root, change the
@@ -31,6 +33,26 @@
 
   <title>ماسح الباركود</title>
   <link rel="manifest" href="manifest.json">
+  <script>
+    // iPhone/iPad Safari only shows a <video> inside the page when it is
+    // muted and "playsinline"; otherwise the camera preview stays black even
+    // though barcodes are read. mobile_scanner doesn't set these, so set them
+    // on every video right before it plays (the only video is the camera).
+    (function () {
+      var play = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function () {
+        if (this instanceof HTMLVideoElement) {
+          this.muted = true;
+          this.playsInline = true;
+          this.setAttribute('muted', '');
+          this.setAttribute('playsinline', '');
+          this.setAttribute('webkit-playsinline', '');
+          this.setAttribute('autoplay', '');
+        }
+        return play.apply(this, arguments);
+      };
+    })();
+  </script>
 </head>
 <body>
   <!--
