@@ -1,4 +1,3 @@
-import 'dart:ui';
 
 /// Sort mode for product lists
 enum SortMode { arabic, latin }
@@ -162,13 +161,6 @@ int _compareLatinNames(String a, String b) {
   final keyA = _createSortKey(normalizedA, isArabic: false);
   final keyB = _createSortKey(normalizedB, isArabic: false);
   return keyA.compareTo(keyB);
-}
-
-/// Check if text is purely Arabic (no Latin characters)
-bool _isPurelyArabic(String text) {
-  final hasLatin = RegExp(r'[a-zA-Z\u00C0-\u00FF]').hasMatch(text);
-  final hasArabic = RegExp(r'[\u0621-\u064A\u0660-\u0669]').hasMatch(text);
-  return hasArabic && !hasLatin;
 }
 
 /// Sort products by name using the specified sort mode and order

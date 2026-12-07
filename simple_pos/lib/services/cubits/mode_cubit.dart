@@ -8,12 +8,4 @@ class ModeCubit extends Cubit<AppMode> {
   void setMode(AppMode mode) {
     emit(mode);
   }
-
-  void toggleMode() {
-    if (state == AppMode.online) {
-      emit(AppMode.offline);
-    } else {
-      emit(AppMode.online);
-    }
-  }
 }

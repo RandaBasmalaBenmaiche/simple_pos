@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 
 import 'hive_database.dart';
@@ -76,11 +75,6 @@ class DBfactory {
         'is_active': 1,
       });
     });
-  }
-
-  static Future<int> nextId(String key) async {
-    final db = await getDatabase();
-    return db.transaction((txn) => _nextId(txn, key));
   }
 
   static Future<int> allocateId(DatabaseClient client, String key) {

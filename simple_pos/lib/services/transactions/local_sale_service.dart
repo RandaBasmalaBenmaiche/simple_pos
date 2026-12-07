@@ -28,7 +28,167 @@ class LocalSaleResult {
   final double customerDebtAfterSale;
 }
 
+class VoidInvoiceResult {
+  const VoidInvoiceResult({
+    required this.restoredItems,
+    required this.missingProducts,
+    required this.debtReduced,
+  });
+
+  /// Invoice lines whose quantity was put back into stock.
+  final int restoredItems;
+
+  /// Invoice lines whose product no longer exists, so nothing was restored.
+  final int missingProducts;
+
+  /// Amount removed from the customer's debt (0 when there is no customer).
+  final double debtReduced;
+}
+
 class LocalSaleService {
+  /// Debt a sale added to its customer, or null when the invoice predates
+  /// `paid_amount` being recorded (the caller must then ask for the amount).
+  static double? debtAddedBy(Map<String, dynamic> invoice) {
+    final paid = double.tryParse(invoice['paid_amount']?.toString() ?? '');
+    if (paid == null) return null;
+    final total = double.tryParse(invoice['total']?.toString() ?? '') ?? 0;
+    return (total - paid).clamp(0, double.infinity).toDouble();
+  }
+
+  /// Cancels a sale: puts its quantities back into stock, removes the debt it
+  /// added, and marks the invoice voided (kept for history, excluded from
+  /// profit). Uses an upsert flag rather than a delete because deletes don't
+  /// propagate to other devices on pull.
+  ///
+  /// [manualDebtReduction] is only used for old invoices with no recorded
+  /// `paid_amount`.
+  Future<VoidInvoiceResult> voidInvoice({
+    required int invoiceId,
+    double? manualDebtReduction,
+  }) async {
+    final db = await DBfactory.getDatabase();
+    final restoredProducts = <Map<String, Object?>>[];
+    late final int storeId;
+
+    final result = await db.transaction((txn) async {
+      final invoice = await DBfactory.invoicesStore.record(invoiceId).get(txn);
+      if (invoice == null) {
+        throw LocalSaleException('الفاتورة غير موجودة');
+      }
+      final voidedAt = invoice['voided_at']?.toString();
+      if (voidedAt != null && voidedAt.isNotEmpty) {
+        throw LocalSaleException('هذه الفاتورة ملغاة مسبقاً');
+      }
+      storeId = invoice['store_id'] as int? ?? 0;
+      final invoiceSyncId = invoice['sync_id']?.toString();
+
+      // 1) Put the stock back.
+      final itemSnapshots = await DBfactory.invoiceItemsStore.find(txn);
+      int restored = 0;
+      int missing = 0;
+      for (final snapshot in itemSnapshots) {
+        final item = snapshot.value;
+        final belongs =
+            int.tryParse(item['invoice_id']?.toString() ?? '') == invoiceId ||
+                (invoiceSyncId != null &&
+                    item['invoice_sync_id']?.toString() == invoiceSyncId);
+        if (!belongs) continue;
+
+        final qty = double.tryParse(item['quantity']?.toString() ?? '') ?? 0;
+        if (qty <= 0) continue;
+
+        final product = await _findProductForSale(
+          txn,
+          storeId,
+          Map<String, dynamic>.from(item),
+        );
+        if (product == null) {
+          missing++;
+          continue;
+        }
+
+        final currentQty =
+            double.tryParse(product['productQuantity']?.toString() ?? '0') ?? 0;
+        final updatedProduct = DBfactory.withSyncMetadata(
+          {
+            ...product,
+            'productQuantity': _formatQuantity(currentQty + qty),
+          },
+          syncId: product['sync_id']?.toString(),
+          deviceId: product['device_id']?.toString(),
+        );
+        await DBfactory.stockStore
+            .record(product['id'] as int)
+            .put(txn, updatedProduct);
+        await DBfactory.queueUpsert(txn, table: 'stock', record: updatedProduct);
+        restoredProducts.add(updatedProduct);
+        restored++;
+      }
+
+      // 2) Remove the debt this sale added.
+      double debtReduced = 0;
+      final customerId = invoice['customer_id'] as int?;
+      if (customerId != null) {
+        final reduction = debtAddedBy(Map<String, dynamic>.from(invoice)) ??
+            (manualDebtReduction ?? 0);
+        final customer = reduction > 0
+            ? await DBfactory.customersStore.record(customerId).get(txn)
+            : null;
+        if (customer != null) {
+          final currentDebt = (customer['debt'] as num?)?.toDouble() ?? 0;
+          final newDebt =
+              (currentDebt - reduction).clamp(0, double.infinity).toDouble();
+          debtReduced = currentDebt - newDebt;
+
+          final updatedCustomer = DBfactory.withSyncMetadata(
+            {...customer, 'debt': newDebt},
+            syncId: customer['sync_id']?.toString(),
+            deviceId: customer['device_id']?.toString(),
+          );
+          await DBfactory.customersStore
+              .record(customerId)
+              .put(txn, updatedCustomer);
+          await DBfactory.queueUpsert(
+            txn,
+            table: 'customers',
+            record: updatedCustomer,
+          );
+        }
+      }
+
+      // 3) Mark the invoice voided.
+      final updatedInvoice = DBfactory.withSyncMetadata(
+        {...invoice, 'id': invoiceId, 'voided_at': DBfactory.nowIso()},
+        syncId: invoiceSyncId,
+        deviceId: invoice['device_id']?.toString(),
+      );
+      await DBfactory.invoicesStore.record(invoiceId).put(txn, updatedInvoice);
+      await DBfactory.queueUpsert(txn, table: 'invoices', record: updatedInvoice);
+
+      return VoidInvoiceResult(
+        restoredItems: restored,
+        missingProducts: missing,
+        debtReduced: debtReduced,
+      );
+    });
+
+    for (final product in restoredProducts) {
+      await NotificationService.instance.checkAndCreateNotification(
+        storeId: storeId,
+        productId: product['id'] as int,
+        currentQty:
+            double.tryParse(product['productQuantity']?.toString() ?? '0') ?? 0,
+        minStock: product['min_stock'] as int? ?? 0,
+      );
+    }
+
+    await SyncService.instance.flush();
+    return result;
+  }
+
+  static String _formatQuantity(double qty) =>
+      qty == qty.roundToDouble() ? qty.toInt().toString() : qty.toString();
+
   Future<LocalSaleResult> sellCart({
     required int storeId,
     required List<Map<String, dynamic>> items,
@@ -161,6 +321,9 @@ class LocalSaleService {
         'customer_sync_id': customerRecord?['sync_id']?.toString(),
         'total_debt_customer': customerDebtAfterSale.toStringAsFixed(2),
         'profit': invoiceProfit.toStringAsFixed(2),
+        // A plain "بيع" sale (no paidAmount) is paid in full. Recording this
+        // lets voidInvoice reverse exactly the debt this sale added.
+        'paid_amount': (paidAmount ?? invoiceTotal).toStringAsFixed(2),
       }, syncId: invoiceSyncId, deviceId: deviceId);
 
       await DBfactory.invoicesStore.record(invoiceId).put(txn, invoiceRecord);

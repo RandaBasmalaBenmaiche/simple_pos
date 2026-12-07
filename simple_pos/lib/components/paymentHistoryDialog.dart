@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:simple_pos/services/local_database/model/tabledebt.dart';
 import 'package:simple_pos/services/formatters/display_formatters.dart';
-import 'package:simple_pos/styles/my_colors.dart';
 
 Future<void> showPaymentHistoryDialog(
   BuildContext context,

@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:simple_pos/components/scrollArrowButtons.dart';
 import 'package:simple_pos/services/formatters/display_formatters.dart';
 import 'package:simple_pos/styles/my_colors.dart';
-import 'package:simple_pos/components/paymentHistoryDialog.dart';
 
 class POSCustomersTable extends StatefulWidget {
   final List<Map<String, dynamic>> customers;

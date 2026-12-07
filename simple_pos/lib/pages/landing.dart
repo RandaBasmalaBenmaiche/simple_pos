@@ -13,6 +13,7 @@ import 'package:simple_pos/pages/stock.dart';
 import 'package:simple_pos/pages/vendre.dart';
 import 'package:simple_pos/components/landingIconButton.dart';
 import 'package:simple_pos/components/priceDialog.dart';
+import 'package:simple_pos/components/pin_dialog.dart';
 
 class Landing extends StatefulWidget {
   const Landing({super.key});
@@ -22,65 +23,9 @@ class Landing extends StatefulWidget {
 }
 
 class _LandingState extends State<Landing> {
-  static const _privateSpacePassword = '18071970';
-
   Future<void> _showPrivateSpaceDialog() async {
-    final passwordController = TextEditingController();
-    final passwordFocusNode = FocusNode();
-
-    final bool? isCorrect = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) {
-        return AlertDialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
-          title: const Text('أدخل كلمة مرور الفضاء الخاص', textAlign: TextAlign.center),
-          content: TextField(
-            controller: passwordController,
-            focusNode: passwordFocusNode,
-            autofocus: true,
-            obscureText: true,
-            keyboardType: TextInputType.number,
-            textInputAction: TextInputAction.done,
-            decoration: const InputDecoration(
-              hintText: 'كلمة المرور',
-              border: OutlineInputBorder(),
-            ),
-            onSubmitted: (_) {
-              if (passwordController.text == _privateSpacePassword) {
-                Navigator.of(dialogContext).pop(true);
-              } else {
-                ScaffoldMessenger.of(dialogContext).showSnackBar(
-                  const SnackBar(content: Text('كلمة المرور غير صحيحة')),
-                );
-              }
-            },
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('إلغاء'),
-            ),
-            ElevatedButton(
-              onPressed: () {
-                if (passwordController.text == _privateSpacePassword) {
-                  Navigator.of(dialogContext).pop(true);
-                } else {
-                  ScaffoldMessenger.of(dialogContext).showSnackBar(
-                    const SnackBar(content: Text('كلمة المرور غير صحيحة')),
-                  );
-                }
-              },
-              child: const Text('دخول'),
-            ),
-          ],
-        );
-      },
-    );
-
-    passwordController.dispose();
-    passwordFocusNode.dispose();
-
-    if (isCorrect == true && mounted) {
+    final isCorrect = await showPinDialog(context);
+    if (isCorrect && mounted) {
       await Navigator.push(
         context,
         MaterialPageRoute(builder: (context) => const POSPageOverview()),

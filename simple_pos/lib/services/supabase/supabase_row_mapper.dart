@@ -23,8 +23,6 @@ class SupabaseRowMapper {
       case 'invoice_items':
         return {
           ...normalized,
-          'invoice_sync_id':
-              normalized['invoice_sync_id'] ?? normalized['invoice_sync_id'],
           'productcodebar': normalized['productCodeBar'],
           'productname': normalized['productName'],
           'totalprice': normalized['totalPrice'],
@@ -50,7 +48,6 @@ class SupabaseRowMapper {
               remote['productCodeBar'] ?? remote['productcodebar'],
           'productQuantity':
               remote['productQuantity'] ?? remote['productquantity'],
-          'min_stock': remote['min_stock'] ?? remote['min_stock'],
         };
       case 'invoice_items':
         return {

@@ -4,6 +4,7 @@ import 'package:simple_pos/components/scrollArrowButtons.dart';
 import 'package:simple_pos/components/myAppBar.dart';
 import 'package:simple_pos/components/product_matching_dialog.dart';
 import 'package:simple_pos/services/local_database/model/tablestock.dart';
+import 'package:simple_pos/services/local_database/model/tablealiases.dart';
 import 'package:simple_pos/services/local_database/model/tablecustomers.dart';
 import 'package:simple_pos/services/local_database/model/tableinvoice.dart';
 import 'package:simple_pos/services/cubits/storeCubit.dart';
@@ -133,7 +134,7 @@ class _POSPageOverviewState extends State<POSPageOverview> {
 
     double profit = 0;
     for (var invoice in invoices) {
-      if (invoice['profit'] != null) {
+      if (invoice['profit'] != null && !isInvoiceVoided(invoice)) {
         DateTime invoiceDate =
             DateTime.tryParse(invoice['date'] ?? '') ?? DateTime.now();
 
@@ -204,6 +205,7 @@ class _POSPageOverviewState extends State<POSPageOverview> {
     final invoices = await invoiceTable.getInvoices(storeId);
 
     final dailyInvoices = invoices.where((inv) {
+      if (isInvoiceVoided(inv)) return false;
       final invoiceDate = DateTime.tryParse(inv['date']?.toString() ?? '');
       if (invoiceDate == null) return false;
       return DateFormat('yyyy-MM-dd').format(invoiceDate) == dateStr;
@@ -296,6 +298,94 @@ class _POSPageOverviewState extends State<POSPageOverview> {
     );
   }
 
+  /// Lists the names the AI import has learned (alias → product) so a wrong
+  /// link can be removed; otherwise it would mismatch on every future import.
+  Future<void> _showSavedAliasesDialog() async {
+    final store = BlocProvider.of<StoreCubit>(context, listen: false).state;
+    final aliasTable = DAliasesTable();
+    var aliases = await aliasTable.getAliasesByStore(store);
+    if (!mounted) return;
+
+    final productNames = {
+      for (final p in allProducts) p['id'] as int: (p['productName'] ?? '').toString(),
+    };
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: const Text("الأسماء المحفوظة"),
+          content: SizedBox(
+            width: 480,
+            child: aliases.isEmpty
+                ? const Padding(
+                    padding: EdgeInsets.all(16),
+                    child: Text(
+                      "لا توجد أسماء محفوظة بعد. تُحفظ تلقائياً عند ربط منتج من صورة بمنتج موجود.",
+                    ),
+                  )
+                : ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: aliases.length,
+                    separatorBuilder: (_, __) => const Divider(height: 1),
+                    itemBuilder: (_, index) {
+                      final alias = aliases[index];
+                      final productName =
+                          productNames[alias['product_id']] ?? 'منتج محذوف';
+                      return ListTile(
+                        key: ValueKey(alias['id']),
+                        title: Text(alias['alias_name'].toString()),
+                        subtitle: Text("← $productName"),
+                        trailing: IconButton(
+                          icon: const Icon(Icons.delete_outline, color: Colors.redAccent),
+                          tooltip: "حذف",
+                          onPressed: () async {
+                            final confirm = await showDialog<bool>(
+                              context: dialogContext,
+                              builder: (confirmContext) => AlertDialog(
+                                title: const Text("حذف الاسم المحفوظ؟"),
+                                content: Text(
+                                  "لن يُربط \"${alias['alias_name']}\" تلقائياً بـ \"$productName\" في الاستيراد القادم.",
+                                ),
+                                actions: [
+                                  TextButton(
+                                    onPressed: () => Navigator.pop(confirmContext, false),
+                                    child: const Text("إلغاء"),
+                                  ),
+                                  ElevatedButton(
+                                    onPressed: () => Navigator.pop(confirmContext, true),
+                                    child: const Text("حذف"),
+                                  ),
+                                ],
+                              ),
+                            );
+                            if (confirm != true) return;
+
+                            final ok = await aliasTable.deleteAlias(alias['id'] as int);
+                            final refreshed = await aliasTable.getAliasesByStore(store);
+                            setDialogState(() => aliases = refreshed);
+                            if (!ok && dialogContext.mounted) {
+                              ScaffoldMessenger.of(dialogContext).showSnackBar(
+                                const SnackBar(content: Text("تعذر حذف الاسم")),
+                              );
+                            }
+                          },
+                        ),
+                      );
+                    },
+                  ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text("إغلاق"),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   void _toggleProductSelection(int id) {
     setState(() {
       if (_selectedProductIds.contains(id)) {
@@ -306,21 +396,23 @@ class _POSPageOverviewState extends State<POSPageOverview> {
     });
   }
 
-  String _calculateEan13Checksum(String code) {
-    if (code.length != 12) return '';
-    int sum = 0;
-    for (int i = 0; i < 12; i++) {
-      int digit = int.tryParse(code[i]) ?? 0;
-      sum += (i % 2 == 0) ? digit * 1 : digit * 3;
-    }
-    int checksum = (10 - (sum % 10)) % 10;
-    return checksum.toString();
-  }
-
   Future<void> _printSelectedBarcodes() async {
     if (_selectedProductIds.isEmpty) return;
 
-    final selectedProducts = allProducts.where((p) => _selectedProductIds.contains(p['id'] as int)).toList();
+    final selected = allProducts.where((p) => _selectedProductIds.contains(p['id'] as int));
+    // EAN-13 needs 12 digits (checksum computed) or 13 digits; anything else
+    // would make the whole PDF fail to render, so skip it and say so.
+    final ean13Pattern = RegExp(r'^\d{12,13}$');
+    final selectedProducts = selected
+        .where((p) => ean13Pattern.hasMatch(p['productCodeBar']?.toString().trim() ?? ''))
+        .toList();
+    final skipped = selected.length - selectedProducts.length;
+
+    if (skipped > 0 && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('تم تجاهل $skipped منتج بدون باركود EAN-13 صالح')),
+      );
+    }
     if (selectedProducts.isEmpty) return;
 
     final fontData = await rootBundle.load("assets/fonts/NotoNaskhArabic-VariableFont_wght.ttf");
@@ -337,7 +429,7 @@ class _POSPageOverviewState extends State<POSPageOverview> {
               runSpacing: 20,
               children: selectedProducts.map((product) {
                 final name = product['productName']?.toString() ?? 'منتج';
-                final code = product['productCodeBar']?.toString() ?? '';
+                final code = product['productCodeBar']?.toString().trim() ?? '';
                 return pw.Column(
                   children: [
                     pw.Text(
@@ -997,6 +1089,15 @@ class _POSPageOverviewState extends State<POSPageOverview> {
                   const SizedBox(height: 10),
                   SizedBox(
                     width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: _showSavedAliasesDialog,
+                      icon: const Icon(Icons.link, size: 18),
+                      label: const Text("الأسماء المحفوظة"),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
                     child: ElevatedButton.icon(
                       onPressed: () {
                         setState(() {
@@ -1185,54 +1286,108 @@ class _POSPageOverviewState extends State<POSPageOverview> {
             onScrollDown: () => _scrollBy(220),
           ),
           const SizedBox(height: 10),
+          _buildSelectionBar(),
           Expanded(
             child: ListView.builder(
               controller: _scrollController,
               itemCount: products.length,
-              itemBuilder: (context, index) {
-                final product = products[index];
-                final name = (product['productName'] ?? 'غير محدد').toString();
-                final code = (product['productCodeBar'] ?? '-').toString();
-                final quantity = (product['productQuantity'] ?? 0).toString();
-                final price = DisplayFormatters.price(product['productPrice']);
-                final buyingPrice =
-                    DisplayFormatters.price(product['productBuyingPrice']);
+              itemBuilder: (context, index) => _buildProductCard(products[index]),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 
-                final productId = product['id'] as int;
-                final isSelected = _selectedProductIds.contains(productId);
+  /// One product row, shared by the wide and narrow layouts.
+  /// Long-press (touch) or right-click (mouse) selects it for batch barcode
+  /// printing; while a selection exists, a plain tap toggles selection too.
+  Widget _buildProductCard(Map<String, dynamic> product) {
+    final name = (product['productName'] ?? 'غير محدد').toString();
+    final code = (product['productCodeBar'] ?? '-').toString();
+    final quantity = (product['productQuantity'] ?? 0).toString();
+    final price = DisplayFormatters.price(product['productPrice']);
+    final buyingPrice = DisplayFormatters.price(product['productBuyingPrice']);
 
-                return InkWell(
-                  onSecondaryTap: () => _toggleProductSelection(productId),
-                  child: Card(
-                    margin: const EdgeInsets.symmetric(vertical: 6),
-                    color: _getProductPastelColor(product),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                      side: isSelected
-                          ? const BorderSide(color: Colors.blue, width: 3)
-                          : BorderSide.none,
-                    ),
-                    child: ListTile(
-                      onTap: () => _editProductDetails(product),
-                      title: Text(name),
-                      subtitle: Text(
-                        "الكود: $code - الكمية: ${DisplayFormatters.quantity(quantity)}",
-                      ),
-                      trailing: SizedBox(
-                        width: 140,
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Text("سعر البيع: $price دج"),
-                            Text("سعر الشراء: $buyingPrice دج"),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                );
-              },
+    final productId = product['id'] as int;
+    final isSelected = _selectedProductIds.contains(productId);
+    final selecting = _selectedProductIds.isNotEmpty;
+
+    return InkWell(
+      key: ValueKey(productId),
+      onSecondaryTap: () => _toggleProductSelection(productId),
+      child: Card(
+        margin: const EdgeInsets.symmetric(vertical: 6),
+        color: _getProductPastelColor(product),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: isSelected
+              ? const BorderSide(color: Colors.blue, width: 3)
+              : BorderSide.none,
+        ),
+        child: ListTile(
+          onTap: selecting
+              ? () => _toggleProductSelection(productId)
+              : () => _editProductDetails(product),
+          onLongPress: () => _toggleProductSelection(productId),
+          leading: selecting
+              ? Icon(
+                  isSelected ? Icons.check_circle : Icons.radio_button_unchecked,
+                  color: isSelected ? Colors.blue : Colors.black38,
+                )
+              : null,
+          title: Text(name),
+          subtitle: Text(
+            "الكود: $code - الكمية: ${DisplayFormatters.quantity(quantity)}",
+          ),
+          trailing: SizedBox(
+            width: 140,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text("سعر البيع: $price دج"),
+                Text("سعر الشراء: $buyingPrice دج"),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Shown above the product list only while products are selected.
+  Widget _buildSelectionBar() {
+    if (_selectedProductIds.isEmpty) return const SizedBox.shrink();
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: Colors.blue.shade50,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.blue),
+      ),
+      child: Row(
+        children: [
+          Text(
+            "${_selectedProductIds.length} محدد",
+            style: const TextStyle(fontWeight: FontWeight.bold),
+          ),
+          const Spacer(),
+          TextButton.icon(
+            onPressed: () => setState(_selectedProductIds.clear),
+            icon: const Icon(Icons.close),
+            label: const Text("إلغاء التحديد"),
+          ),
+          const SizedBox(width: 8),
+          ElevatedButton.icon(
+            onPressed: _printSelectedBarcodes,
+            icon: const Icon(Icons.qr_code_2),
+            label: const Text("طباعة الباركود"),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.blue,
+              foregroundColor: Colors.white,
             ),
           ),
         ],
@@ -1392,6 +1547,15 @@ class _POSPageOverviewState extends State<POSPageOverview> {
                             ),
                           ),
                         ),
+                        const SizedBox(height: 10),
+                        SizedBox(
+                          width: double.infinity,
+                          child: OutlinedButton.icon(
+                            onPressed: _showSavedAliasesDialog,
+                            icon: const Icon(Icons.link),
+                            label: const Text("الأسماء المحفوظة"),
+                          ),
+                        ),
                       ],
                     ),
                   ),
@@ -1409,54 +1573,12 @@ class _POSPageOverviewState extends State<POSPageOverview> {
                     onScrollDown: () => _scrollBy(220),
                   ),
                   const SizedBox(height: 10),
+                  _buildSelectionBar(),
                   Expanded(
                     child: ListView.builder(
                       controller: _scrollController,
                       itemCount: products.length,
-                      itemBuilder: (context, index) {
-                        final product = products[index];
-                        final name = (product['productName'] ?? 'غير محدد').toString();
-                        final code = (product['productCodeBar'] ?? '-').toString();
-                        final quantity = (product['productQuantity'] ?? 0).toString();
-                        final price = DisplayFormatters.price(product['productPrice']);
-                        final buyingPrice =
-                            DisplayFormatters.price(product['productBuyingPrice']);
-
-                        final productId = product['id'] as int;
-                        final isSelected = _selectedProductIds.contains(productId);
-
-                        return InkWell(
-                          onSecondaryTap: () => _toggleProductSelection(productId),
-                          child: Card(
-                            margin: const EdgeInsets.symmetric(vertical: 6),
-                            color: _getProductPastelColor(product),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(12),
-                              side: isSelected
-                                  ? const BorderSide(color: Colors.blue, width: 3)
-                                  : BorderSide.none,
-                            ),
-                            child: ListTile(
-                              onTap: () => _editProductDetails(product),
-                              title: Text(name),
-                              subtitle: Text(
-                                "الكود: $code - الكمية: ${DisplayFormatters.quantity(quantity)}",
-                              ),
-                              trailing: SizedBox(
-                                width: 140,
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.end,
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    Text("سعر البيع: $price دج"),
-                                    Text("سعر الشراء: $buyingPrice دج"),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        );
-                      },
+                      itemBuilder: (context, index) => _buildProductCard(products[index]),
                     ),
                   ),
                 ],

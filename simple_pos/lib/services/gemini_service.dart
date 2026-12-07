@@ -80,8 +80,3 @@ Expected JSON format:
     }
   }
 }
-
-// Helper to avoid casting errors in the map
-extension MapExt on Map<String, dynamic> {
-  String getSafeString(String key) => this[key]?.toString() ?? '';
-}

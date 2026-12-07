@@ -1,5 +1,4 @@
 import 'package:simple_pos/services/local_database/dbFactory.dart';
-import 'package:simple_pos/services/local_database/hive_database.dart';
 import '../../supabase/web_runtime.dart';
 import '../../sync/sync_service.dart';
 
@@ -47,6 +46,26 @@ class DAliasesTable {
     } catch (e, stacktrace) {
       print('Save alias error: $e --> $stacktrace');
       return null;
+    }
+  }
+
+  /// All saved AI-import names for a store, alphabetically.
+  Future<List<Map<String, dynamic>>> getAliasesByStore(int storeId) async {
+    try {
+      final db = await DBfactory.getDatabase();
+      final snapshots = await DBfactory.productAliasesStore.find(
+        db,
+        finder: Finder(filter: Filter.equals('store_id', storeId)),
+      );
+      return snapshots
+          .map((snapshot) => _normalize(snapshot.key, snapshot.value))
+          .toList()
+        ..sort((a, b) => (a['alias_name'] as String)
+            .toLowerCase()
+            .compareTo((b['alias_name'] as String).toLowerCase()));
+    } catch (e, stacktrace) {
+      print('Get aliases by store error: $e --> $stacktrace');
+      return [];
     }
   }
 

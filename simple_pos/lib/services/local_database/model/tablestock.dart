@@ -230,46 +230,6 @@ class DStockTable {
     }
   }
 
-  Future<bool> addStock({
-    required int id,
-    required double amount,
-  }) async {
-    try {
-      final db = await DBfactory.getDatabase();
-      final updated = await db.transaction((txn) async {
-        final existing = await DBfactory.stockStore.record(id).get(txn);
-        if (existing == null) return false;
-
-        final currentQty = double.tryParse(existing['productQuantity']?.toString() ?? '0') ?? 0;
-        final newQty = currentQty + amount;
-
-        final merged = Map<String, Object?>.from(existing);
-        merged['productQuantity'] = newQty.toString();
-
-        final record = DBfactory.withSyncMetadata(
-          merged,
-          syncId: existing['sync_id']?.toString(),
-          deviceId: existing['device_id']?.toString(),
-        );
-        await DBfactory.stockStore.record(id).put(txn, record);
-        await DBfactory.queueUpsert(txn, table: 'stock', record: record);
-        return true;
-      });
-
-      if (updated) {
-        if (useSupabaseWeb) {
-          await SyncService.instance.flush();
-        } else {
-          SyncService.instance.scheduleSync();
-        }
-      }
-      return updated;
-    } catch (e, stacktrace) {
-      print('Error adding stock: $e --> $stacktrace');
-      return false;
-    }
-  }
-
   Future<bool> updateProductById({
     required int id,
     String? newCodeBar,
@@ -406,6 +366,7 @@ class DStockTable {
     }
   }
 
+  /// Builds the products CSV used by the Stock page's export button.
   Future<String> exportToCsvString(int? storeId) async {
     final stocks = await getProductsByStore(storeId);
     final rows = <List<dynamic>>[
@@ -497,42 +458,6 @@ class DStockTable {
     } catch (e, stacktrace) {
       print('upsertRecord error: $e --> $stacktrace');
       return (id: -1, created: false);
-    }
-  }
-
-  Future<bool> updateQuantity({
-    required String codeBar,
-    int? storeId,
-    required double delta,
-  }) async {
-    try {
-      final product = await getProductByCode(codeBar, storeId);
-      if (product == null) return false;
-
-      final current = double.tryParse(product['productQuantity']?.toString() ?? '0') ?? 0;
-      return updateProductById(
-        id: product['id'] as int,
-        newQuantity: (current + delta).toString(),
-      );
-    } catch (e, stacktrace) {
-      print('Error updating quantity: $e --> $stacktrace');
-      return false;
-    }
-  }
-
-  Future<List<int>> insertRecords(List<Map<String, dynamic>> records) async {
-    final ids = <int>[];
-    try {
-      for (final record in records) {
-        final id = await insertRecord(record);
-        if (id != null) {
-          ids.add(id);
-        }
-      }
-      return ids;
-    } catch (e, stacktrace) {
-      print('$e --> $stacktrace');
-      return [];
     }
   }
 

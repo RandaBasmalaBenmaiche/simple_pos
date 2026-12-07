@@ -22,11 +22,6 @@ import 'package:simple_pos/styles/my_colors.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:simple_pos/main.dart';
 import 'package:simple_pos/pages/vendre.dart';
-import 'package:pdf/pdf.dart';
-import 'package:pdf/widgets.dart' as pw;
-import 'package:printing/printing.dart';
-import 'package:arabic_reshaper/arabic_reshaper.dart';
-import 'package:bidi/bidi.dart' as bidi_lib;
 
 class POSPageStock extends StatefulWidget {
   const POSPageStock({super.key});
@@ -196,22 +191,7 @@ class _POSPageState extends State<POSPageStock> with RouteAware {
 
   Future<void> exportProductsToCSV() async {
     final currentStore = BlocProvider.of<StoreCubit>(context, listen: false).state;
-    final allProducts = await _stockTable.getProductsByStore(currentStore);
-    List<List<dynamic>> rows = [
-      ['productName', 'productPrice', 'productBuyingPrice', 'productCodeBar', 'productQuantity']
-    ];
-
-    for (var product in allProducts) {
-      rows.add([
-        product['productName'] ?? '',
-        product['productPrice'] ?? '',
-        product['productBuyingPrice'] ?? '',
-        product['productCodeBar'] ?? '',
-        product['productQuantity'] ?? '',
-      ]);
-    }
-
-    String csv = const ListToCsvConverter().convert(rows);
+    final csv = await _stockTable.exportToCsvString(currentStore);
 
     if (kIsWeb) {
       await downloadTextFile('products_export.csv', csv);
@@ -243,14 +223,6 @@ class _POSPageState extends State<POSPageStock> with RouteAware {
     }
   }
 
-  String _fixArabic(String text) {
-    try {
-      final reshaped = ArabicReshaper().reshape(text);
-      return String.fromCharCodes(bidi_lib.logicalToVisual(reshaped));
-    } catch (e) {
-      return text;
-    }
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -401,7 +373,7 @@ class _POSPageState extends State<POSPageStock> with RouteAware {
                   });
 
                   final productId = product['id'] as int?;
-                  final success = productId != null
+                  productId != null
                       ? await _stockTable.updateProductById(
                           id: productId,
                           newQuantity:
@@ -427,12 +399,12 @@ class _POSPageState extends State<POSPageStock> with RouteAware {
                     if (allIndex != -1) allItems[allIndex]["min_stock"] = newMinStock;
                   });
 
-                  final success = productId != null
-                      ? await _stockTable.updateProductById(
-                          id: productId,
-                          newMinStock: newMinStock,
-                        )
-                      : false;
+                  if (productId != null) {
+                    await _stockTable.updateProductById(
+                      id: productId,
+                      newMinStock: newMinStock,
+                    );
+                  }
 
                   if (mounted) {
                     await _loadItems(store);

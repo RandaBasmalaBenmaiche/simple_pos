@@ -4,6 +4,7 @@ import 'package:pdf/pdf.dart';
 import 'package:printing/printing.dart';
 import 'package:simple_pos/components/myAppBar.dart';
 import 'package:simple_pos/components/scrollArrowButtons.dart';
+import 'package:simple_pos/components/voided_chip.dart';
 import 'package:simple_pos/services/formatters/display_formatters.dart';
 import 'package:simple_pos/services/local_database/model/tableinvoice.dart';
 import 'package:simple_pos/styles/my_colors.dart';
@@ -105,9 +106,16 @@ class _InvoicePreviewPageState extends State<InvoicePreviewPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            'فاتورة رقم ${DisplayFormatters.quantity(invoice?['id'])}',
-            style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            children: [
+              Text(
+                'فاتورة رقم ${DisplayFormatters.quantity(invoice?['id'])}',
+                style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
+              ),
+              if (invoice != null && isInvoiceVoided(invoice!)) const VoidedChip(),
+            ],
           ),
           const SizedBox(height: 8),
           Text('التاريخ: $formattedDate'),

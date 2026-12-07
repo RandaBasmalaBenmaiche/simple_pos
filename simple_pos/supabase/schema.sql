@@ -20,7 +20,8 @@ create table if not exists public.stock (
   productPrice text,
   productBuyingPrice text,
   productCodeBar text,
-  productQuantity text
+  productQuantity text,
+  min_stock integer default 0
 );
 
 create table if not exists public.customers (
@@ -60,7 +61,9 @@ create table if not exists public.invoices (
   customer_id bigint,
   customer_sync_id uuid,
   total_debt_customer text not null default '0',
-  profit text not null default '0'
+  profit text not null default '0',
+  paid_amount text,
+  voided_at timestamptz
 );
 
 create table if not exists public.invoice_items (
@@ -86,6 +89,21 @@ alter table public.invoices
 
 alter table public.invoice_items
   add column if not exists invoice_sync_id uuid;
+
+-- Columns added after the first deployment. Safe to re-run on an existing
+-- project. The invoice columns MUST exist before shipping an app version
+-- that writes them, or every invoice upload will fail.
+alter table public.stock
+  add column if not exists min_stock integer default 0;
+
+-- Amount paid at sale time (null on invoices created before it was recorded).
+alter table public.invoices
+  add column if not exists paid_amount text;
+
+-- Set when an invoice is cancelled. Voided invoices stay for history but are
+-- excluded from profit; a flag (not a delete) so it reaches other devices.
+alter table public.invoices
+  add column if not exists voided_at timestamptz;
 
 create index if not exists idx_stock_store_id on public.stock (store_id);
 create index if not exists idx_customers_store_id on public.customers (store_id);
@@ -154,6 +172,8 @@ grant all on public.stock to authenticated;
 grant all on public.customers to authenticated;
 grant all on public.debt_payments to authenticated;
 grant all on public.invoices to authenticated;
+grant all on public.invoice_items to authenticated;
+
 create table if not exists public.notifications (
   sync_id uuid primary key,
   local_id bigint not null,
@@ -179,4 +199,35 @@ using (true)
 with check (true);
 
 grant all on public.notifications to authenticated;
+
+-- Names learned by the AI image import, mapped to a canonical stock row.
+-- (Previously only in the root SUPABASE_SQL.sql, which lacked local_id and RLS.)
+create table if not exists public.product_aliases (
+  sync_id uuid primary key,
+  local_id bigint,
+  device_id uuid,
+  updated_at timestamptz not null default now(),
+  product_sync_id uuid not null references public.stock (sync_id) on delete cascade,
+  alias_name text not null,
+  store_sync_id uuid not null references public.stores (sync_id) on delete cascade
+);
+
+-- For projects created from the old SUPABASE_SQL.sql: the app sends local_id.
+alter table public.product_aliases
+  add column if not exists local_id bigint;
+
+create index if not exists idx_product_aliases_name_store
+  on public.product_aliases (alias_name, store_sync_id);
+
+alter table public.product_aliases enable row level security;
+
+drop policy if exists product_aliases_authenticated_access on public.product_aliases;
+create policy product_aliases_authenticated_access
+on public.product_aliases
+for all
+to authenticated
+using (true)
+with check (true);
+
+grant all on public.product_aliases to authenticated;
 

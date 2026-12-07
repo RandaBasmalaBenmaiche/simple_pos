@@ -2,8 +2,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:simple_pos/components/scrollArrowButtons.dart';
 import 'package:simple_pos/components/myAppBar.dart';
+import 'package:simple_pos/components/pin_dialog.dart';
+import 'package:simple_pos/components/voided_chip.dart';
+import 'package:simple_pos/services/transactions/local_sale_service.dart';
 import 'package:simple_pos/services/formatters/display_formatters.dart';
-import 'package:simple_pos/services/local_database/model/tablecustomers.dart';
 import 'package:simple_pos/services/local_database/model/tableinvoice.dart';
 import 'package:simple_pos/services/cubits/storeCubit.dart';
 import 'package:simple_pos/services/supabase/web_realtime_service.dart';
@@ -43,6 +45,11 @@ Future<pw.Document> generateInvoicePdf(
               "وصل رقم ${invoice['id'].toString().padLeft(2, '0') }",
               style: pw.TextStyle(font: ttf, fontSize: 24, fontWeight: pw.FontWeight.bold),
             ),
+            if (isInvoiceVoided(invoice))
+              pw.Text(
+                "فاتورة ملغاة",
+                style: pw.TextStyle(font: ttf, fontSize: 18, color: PdfColors.red, fontWeight: pw.FontWeight.bold),
+              ),
             pw.SizedBox(height: 10),
             pw.Text("التاريخ: $formattedDate", style: pw.TextStyle(font: ttf)),
             pw.Text("الزبون: ${invoice['customer_name'] ?? 'زائر'}", style: pw.TextStyle(font: ttf)),
@@ -109,7 +116,6 @@ class POSPageHistorique extends StatefulWidget {
 
 class _POSPageHistoriqueState extends State<POSPageHistorique> {
   List<Map<String, dynamic>> All_invoices = [];
-  List<Map<String, dynamic>> All_customers = [];
   List<Map<String, dynamic>> invoices = [];
   TextEditingController searchController = TextEditingController();
   StreamSubscription<Set<String>>? _realtimeSub;
@@ -126,27 +132,13 @@ class _POSPageHistoriqueState extends State<POSPageHistorique> {
   List<int> months = [];
   List<int> days = [];
 
-  double totalProfit = 0;
-  double totalDebts = 0;
-
   Future<void> _loadInvoices(int store) async {
-    final invoiceTable = DInvoiceTable();
-    final customersTable = DCustomersTable();
-    final data = await invoiceTable.getInvoices(store);
-    final dataCust = await customersTable.getCustomers(store);
+    final data = await DInvoiceTable().getInvoices(store);
+    if (!mounted) return;
     setState(() {
-      totalProfit = 0;
-      totalDebts = 0;
       All_invoices = data;
-      All_customers = dataCust;
       invoices = data;
       _generateDateFilters();
-      for (var invoice in invoices) {
-        totalProfit += double.tryParse(invoice['profit']?.toString() ?? '') ?? 0;
-      }
-      for (var cust in All_customers) {
-        totalDebts += double.tryParse(cust['debt']?.toString() ?? '') ?? 0;
-      }
     });
   }
 
@@ -194,11 +186,6 @@ class _POSPageHistoriqueState extends State<POSPageHistorique> {
 
         return true;
       }).toList();
-
-      totalProfit = 0;
-      for (var invoice in invoices) {
-        totalProfit += double.tryParse(invoice['profit']?.toString() ?? '') ?? 0;
-      }
     });
   }
 
@@ -208,7 +195,6 @@ class _POSPageHistoriqueState extends State<POSPageHistorique> {
     if (query.isEmpty) {
       setState(() {
         invoices = List.from(All_invoices);
-        totalProfit = invoices.fold(0, (sum, inv) => sum + (double.tryParse(inv['profit']?.toString() ?? '') ?? 0));
       });
       return;
     }
@@ -219,7 +205,6 @@ class _POSPageHistoriqueState extends State<POSPageHistorique> {
       return date.contains(query) || customer.contains(query);
     }).toList();
 
-    totalProfit = filtered.fold(0, (sum, inv) => sum + (double.tryParse(inv['profit']?.toString() ?? '') ?? 0));
     invoices = filtered;
     setState(() {});
   }
@@ -259,8 +244,7 @@ class _POSPageHistoriqueState extends State<POSPageHistorique> {
     if (useSupabaseWeb) {
       _realtimeSub = WebRealtimeService.instance.changes.listen((tables) {
         if ((tables.contains('invoices') ||
-                tables.contains('invoice_items') ||
-                tables.contains('customers')) &&
+                tables.contains('invoice_items')) &&
             mounted) {
           final store = BlocProvider.of<StoreCubit>(context, listen: false).state;
           _loadInvoices(store);
@@ -356,33 +340,6 @@ class _POSPageHistoriqueState extends State<POSPageHistorique> {
     );
   }
 
-  Widget _buildTotals() {
-    return const Column(children: []);
-  }
-
-  Widget _buildTotalField(String label, double value) {
-    return Container(
-      decoration: BoxDecoration(color: MyColors.secondColor(context), borderRadius: BorderRadius.circular(15)),
-      child: SizedBox(
-        height: 50,
-        width: 300,
-        child: Row(
-          children: [
-            const Text(" دج ", style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
-            Expanded(
-              child: TextField(
-                controller: TextEditingController(text: value.toStringAsFixed(2)),
-                readOnly: true,
-                style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
-                decoration: const InputDecoration(border: InputBorder.none),
-              ),
-            ),
-            Text(" $label: ", style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
-          ],
-        ),
-      ),
-    );
-  }
 
   Widget _buildDropdownFilters() {
     return Row(
@@ -418,6 +375,102 @@ class _POSPageHistoriqueState extends State<POSPageHistorique> {
     );
   }
 
+  /// PIN → confirmation (with a debt field for old invoices) → void → reload.
+  Future<void> _confirmAndVoidInvoice(Map<String, dynamic> invoice) async {
+    final pinOk = await showPinDialog(
+      context,
+      title: 'أدخل كلمة المرور لإلغاء الفاتورة',
+      confirmLabel: 'متابعة',
+    );
+    if (!pinOk || !mounted) return;
+
+    final customerName = invoice['customer_name']?.toString();
+    final hasCustomer = invoice['customer_id'] != null;
+    final debtAdded = LocalSaleService.debtAddedBy(invoice);
+    // Old invoices didn't record the paid amount, so the owner says how much.
+    final askDebt = hasCustomer && debtAdded == null;
+    final debtController = TextEditingController(text: '0');
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text("إلغاء الفاتورة رقم ${invoice['id']}"),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text("• سيتم إرجاع كميات المنتجات إلى المخزون."),
+            if (hasCustomer && debtAdded != null && debtAdded > 0)
+              Text("• سيتم خصم ${DisplayFormatters.price(debtAdded)} دج من دين $customerName."),
+            if (askDebt) ...[
+              const SizedBox(height: 12),
+              Text("هذه فاتورة قديمة لا تحفظ المبلغ المدفوع. كم تريد خصمه من دين $customerName؟"),
+              const SizedBox(height: 8),
+              TextField(
+                controller: debtController,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: InputDecoration(
+                  labelText: "المبلغ المراد خصمه من دين $customerName",
+                  border: const OutlineInputBorder(),
+                ),
+              ),
+            ],
+            const SizedBox(height: 12),
+            const Text(
+              "ستبقى الفاتورة في السجل مع علامة \"ملغاة\" ولن تُحسب في الأرباح.",
+              style: TextStyle(color: Colors.black54),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text("تراجع"),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.redAccent,
+              foregroundColor: Colors.white,
+            ),
+            child: const Text("إلغاء الفاتورة"),
+          ),
+        ],
+      ),
+    );
+
+    final manualDebt = double.tryParse(debtController.text.trim().replaceAll(',', '.'));
+    debtController.dispose();
+    if (confirmed != true || !mounted) return;
+
+    try {
+      final result = await LocalSaleService().voidInvoice(
+        invoiceId: invoice['id'] as int,
+        manualDebtReduction: askDebt ? (manualDebt ?? 0) : null,
+      );
+      if (!mounted) return;
+
+      final notes = <String>["تم إلغاء الفاتورة"];
+      if (result.debtReduced > 0) {
+        notes.add("خُصم ${DisplayFormatters.price(result.debtReduced)} دج من الدين");
+      }
+      if (result.missingProducts > 0) {
+        notes.add("${result.missingProducts} منتج لم يعد موجوداً فلم تُرجع كميته");
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(notes.join(" — "))),
+      );
+
+      final store = BlocProvider.of<StoreCubit>(context, listen: false).state;
+      await _loadInvoices(store);
+    } on LocalSaleException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(e.message)),
+      );
+    }
+  }
+
   Widget _buildInvoicesList() {
     return invoices.isNotEmpty
         ? Flexible(
@@ -442,15 +495,31 @@ class _POSPageHistoriqueState extends State<POSPageHistorique> {
                           ? invoice['customer_name']
                           : 'زائر';
 
+                      final voided = isInvoiceVoided(invoice);
+
                       return Card(
+                        key: ValueKey(invoice['id']),
                         margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                        color: voided ? Colors.grey.shade200 : null,
                         child: ExpansionTile(
-                          title: Text(
-                            "فاتورة رقم${invoice['id'] ?? '-'} - $date -- $customer",
-                            style: const TextStyle(fontWeight: FontWeight.bold),
+                          title: Wrap(
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            spacing: 8,
+                            children: [
+                              Text(
+                                "فاتورة رقم${invoice['id'] ?? '-'} - $date -- $customer",
+                                style: TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  color: voided ? Colors.black45 : null,
+                                  decoration: voided ? TextDecoration.lineThrough : null,
+                                ),
+                              ),
+                              if (voided) const VoidedChip(),
+                            ],
                           ),
                           subtitle: Text(
                             "المجموع: ${(double.tryParse(invoice['total']?.toString() ?? '') ?? 0.0).toStringAsFixed(2)} DA",
+                            style: TextStyle(color: voided ? Colors.black45 : null),
                           ),
                           children: [
                             FutureBuilder<List<Map<String, dynamic>>>(
@@ -483,13 +552,30 @@ class _POSPageHistoriqueState extends State<POSPageHistorique> {
                                         );
                                       }).toList(),
                                     ),
-                                    ElevatedButton.icon(
-                                      onPressed: () async {
-                                        final pdf = await generateInvoicePdf(invoice, items);
-                                        await Printing.layoutPdf(onLayout: (PdfPageFormat format) async => pdf.save());
-                                      },
-                                      icon: const Icon(Icons.picture_as_pdf),
-                                      label: const Text("حفظ PDF"),
+                                    Wrap(
+                                      spacing: 10,
+                                      runSpacing: 10,
+                                      alignment: WrapAlignment.center,
+                                      children: [
+                                        ElevatedButton.icon(
+                                          onPressed: () async {
+                                            final pdf = await generateInvoicePdf(invoice, items);
+                                            await Printing.layoutPdf(onLayout: (PdfPageFormat format) async => pdf.save());
+                                          },
+                                          icon: const Icon(Icons.picture_as_pdf),
+                                          label: const Text("حفظ PDF"),
+                                        ),
+                                        if (!voided)
+                                          ElevatedButton.icon(
+                                            onPressed: () => _confirmAndVoidInvoice(invoice),
+                                            icon: const Icon(Icons.cancel_outlined),
+                                            label: const Text("إلغاء الفاتورة"),
+                                            style: ElevatedButton.styleFrom(
+                                              backgroundColor: Colors.redAccent,
+                                              foregroundColor: Colors.white,
+                                            ),
+                                          ),
+                                      ],
                                     ),
                                     const SizedBox(height: 10),
                                   ],
