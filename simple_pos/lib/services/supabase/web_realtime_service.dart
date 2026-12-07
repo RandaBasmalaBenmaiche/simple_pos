@@ -15,10 +15,15 @@ class WebRealtimeService {
   final List<RealtimeChannel> _channels = [];
   bool _initialized = false;
 
+  /// Mirrors the online/offline switch; while offline, [initialize] (also
+  /// called by AuthGate after login) does nothing.
+  bool _online = true;
+
   Stream<Set<String>> get changes => _changes.stream;
 
   Future<void> initialize() async {
     if (_initialized ||
+        !_online ||
         !useSupabaseWeb ||
         Supabase.instance.client.auth.currentSession == null) {
       return;
@@ -53,7 +58,7 @@ class WebRealtimeService {
     try {
       await SyncService.instance.triggerSync();
     } finally {
-          _changes.add({table});
+      _changes.add({table});
     }
   }
 
@@ -66,6 +71,7 @@ class WebRealtimeService {
   }
 
   Future<void> setOnline(bool online) async {
+    _online = online;
     if (online) {
       await initialize();
     } else {

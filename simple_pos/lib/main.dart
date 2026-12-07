@@ -22,13 +22,18 @@ void main() async {
   await SupabaseProjectConfig.initialize();
   await DBfactory.getDatabase();
   await SimpleAuthService.instance.initialize();
-  await SyncService.instance.initialize();
+
+  // Apply the remembered online/offline choice before anything syncs.
+  final initialMode = await ModeCubit.loadSaved();
+  final startOnline = initialMode == AppMode.online;
+  await WebRealtimeService.instance.setOnline(startOnline);
+  await SyncService.instance.setOnline(startOnline);
 
   runApp(
     MultiBlocProvider(
       providers: [
         BlocProvider(create: (_) => StoreCubit()),
-        BlocProvider(create: (_) => ModeCubit()),
+        BlocProvider(create: (_) => ModeCubit(initialMode)),
         BlocProvider(create: (_) => NotificationCubit()),
         BlocProvider(create: (_) => ImportCubit()),
       ],
@@ -42,10 +47,19 @@ class MainApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      debugShowCheckedModeBanner: false,
-      navigatorObservers: [routeObserver],
-      home: const AuthGate(),
+    // At the root so a mode change applies from any screen (including the
+    // login page), not only while Landing is showing.
+    return BlocListener<ModeCubit, AppMode>(
+      listener: (context, mode) {
+        final isOnline = mode == AppMode.online;
+        unawaited(SyncService.instance.setOnline(isOnline));
+        unawaited(WebRealtimeService.instance.setOnline(isOnline));
+      },
+      child: MaterialApp(
+        debugShowCheckedModeBanner: false,
+        navigatorObservers: [routeObserver],
+        home: const AuthGate(),
+      ),
     );
   }
 }
@@ -59,12 +73,14 @@ class AuthGate extends StatefulWidget {
 
 class _AuthGateState extends State<AuthGate> {
   void _onAuthChanged() {
-    if (SimpleAuthService.instance.isLoggedIn.value) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (SimpleAuthService.instance.isLoggedIn.value) {
         unawaited(WebRealtimeService.instance.initialize());
-        unawaited(SyncService.instance.triggerSync());
-      });
-    }
+      }
+      // Syncs if allowed; otherwise just updates the sync indicator
+      // (e.g. to "not signed in" after logout).
+      unawaited(SyncService.instance.triggerSync());
+    });
   }
 
   @override

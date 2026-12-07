@@ -7,6 +7,38 @@ import '../local_database/dbFactory.dart';
 import '../supabase/supabase_project_config.dart';
 import '../supabase/supabase_row_mapper.dart';
 
+/// What the app-bar sync indicator shows.
+enum SyncPhase {
+  /// Supabase isn't configured in this build: there is nothing to sync to.
+  disabled,
+
+  /// The online/offline switch is set to offline.
+  offline,
+
+  /// Online, but there's no Supabase session (e.g. after an offline login).
+  signedOut,
+  syncing,
+
+  /// The last sync attempt hit errors; changes stay queued and are retried.
+  failed,
+
+  /// Changes are queued and waiting for the next sync.
+  pending,
+  synced,
+}
+
+class SyncStatus {
+  const SyncStatus(this.phase, {this.pending = 0, this.error});
+
+  final SyncPhase phase;
+
+  /// Local changes not yet uploaded.
+  final int pending;
+
+  /// Last sync error, when [phase] is [SyncPhase.failed].
+  final String? error;
+}
+
 class SyncService with WidgetsBindingObserver {
   SyncService._();
 
@@ -27,9 +59,51 @@ class SyncService with WidgetsBindingObserver {
   bool get isSyncRunning => _isSyncRunning;
   Timer? _timer;
 
+  /// The online/offline switch. When false, nothing talks to Supabase, not
+  /// even the direct sync each write triggers; changes just stay queued.
+  bool _online = true;
+  bool get isOnline => _online;
+
+  /// First error of the current/last sync cycle, null when it was clean.
+  String? _cycleError;
+
+  final ValueNotifier<SyncStatus> status =
+      ValueNotifier<SyncStatus>(const SyncStatus(SyncPhase.disabled));
+
   bool get isConfigured => SupabaseProjectConfig.isConfigured;
   bool get isAuthenticated =>
       isConfigured && Supabase.instance.client.auth.currentSession != null;
+
+  /// Recomputes [status] from the mode, the session and the outbox size.
+  Future<void> refreshStatus() async {
+    if (!isConfigured) {
+      status.value = const SyncStatus(SyncPhase.disabled);
+      return;
+    }
+    int pending = 0;
+    try {
+      final db = await DBfactory.getDatabase();
+      pending = await DBfactory.syncOutboxStore.count(db);
+    } catch (_) {
+      // Keep the indicator usable even if the outbox can't be read.
+    }
+
+    final SyncPhase phase;
+    if (!_online) {
+      phase = SyncPhase.offline;
+    } else if (!isAuthenticated) {
+      phase = SyncPhase.signedOut;
+    } else if (_isSyncRunning) {
+      phase = SyncPhase.syncing;
+    } else if (_cycleError != null) {
+      phase = SyncPhase.failed;
+    } else if (pending > 0) {
+      phase = SyncPhase.pending;
+    } else {
+      phase = SyncPhase.synced;
+    }
+    status.value = SyncStatus(phase, pending: pending, error: _cycleError);
+  }
 
   Future<void> initialize() async {
     if (_initialized) {
@@ -50,27 +124,34 @@ class SyncService with WidgetsBindingObserver {
     unawaited(triggerSync());
   }
 
+  /// Every write path calls this (or [flush]); [triggerSync] decides whether
+  /// a sync may actually run, and refreshes [status] either way so the
+  /// pending count stays current while offline.
   void scheduleSync() {
-    if (!isAuthenticated) {
-      return;
-    }
     unawaited(triggerSync());
   }
 
   Future<void> flush() => triggerSync();
 
   Future<void> triggerSync() async {
-    if (!isAuthenticated || _isSyncRunning) {
+    if (!_online || !isAuthenticated || _isSyncRunning) {
+      await refreshStatus();
       return;
     }
 
     _isSyncRunning = true;
+    _cycleError = null;
+    await refreshStatus();
     try {
       final db = await DBfactory.getDatabase();
       await _pushPendingOperations(db);
       await _pullRemoteChanges(db);
+    } catch (e) {
+      _cycleError ??= e.toString();
+      print('Sync cycle error: $e');
     } finally {
       _isSyncRunning = false;
+      await refreshStatus();
     }
   }
 
@@ -81,12 +162,16 @@ class SyncService with WidgetsBindingObserver {
     );
 
     for (final operation in pending) {
+      // Switched offline mid-cycle: stop uploading, the rest stays queued.
+      if (!_online) return;
       try {
         final synced = await _syncOperation(db, operation);
         if (!synced) {
+          _cycleError ??= 'تعذر رفع بعض التغييرات (${operation.value['table']})';
           print('Sync operation returned false for record ${operation.key} (table: ${operation.value['table']})');
         }
       } catch (e, stackTrace) {
+        _cycleError ??= e.toString();
         print('Critical error syncing record ${operation.key}: $e');
         print('Stacktrace: $stackTrace');
       }
@@ -95,9 +180,11 @@ class SyncService with WidgetsBindingObserver {
 
   Future<void> _pullRemoteChanges(HiveDatabase db) async {
     for (final table in _pullOrder) {
+      if (!_online) return;
       try {
         await _pullRemoteTable(db, table);
       } catch (e) {
+        _cycleError ??= e.toString();
         print('Error pulling table $table: $e');
       }
     }
@@ -420,11 +507,18 @@ class SyncService with WidgetsBindingObserver {
     }
   }
 
+  /// Applies the online/offline switch. Offline stops the timer AND blocks
+  /// the direct syncs that writes trigger; going online syncs right away.
   Future<void> setOnline(bool online) async {
+    _online = online;
     if (online) {
       await initialize();
+      // Not awaited: main() calls this before runApp, and a network sync
+      // must not hold up the first frame.
+      unawaited(triggerSync());
     } else {
       await dispose();
+      await refreshStatus();
     }
   }
 }

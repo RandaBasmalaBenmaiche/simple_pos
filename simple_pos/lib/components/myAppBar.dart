@@ -1,10 +1,9 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
-import 'package:simple_pos/services/auth/simple_auth_service.dart';
+import 'package:simple_pos/components/sync_status_indicator.dart';
 import 'package:simple_pos/services/cubits/storeCubit.dart';
 import 'package:simple_pos/services/cubits/notification_cubit.dart';
-import 'package:simple_pos/services/supabase/web_realtime_service.dart';
 import 'package:simple_pos/styles/my_colors.dart';
 import 'package:intl/intl.dart';
 
@@ -82,6 +81,7 @@ class _CustomPOSAppBarState extends State<CustomPOSAppBar> {
             centerTitle: true,
             toolbarHeight: widget.showTitle ? 100 : 60,
             actions: [
+              const SyncStatusIndicator(),
               BlocBuilder<NotificationCubit, NotificationState>(
                 builder: (context, state) {
                   final notifications = state.notifications;
@@ -207,15 +207,7 @@ class _CustomPOSAppBarState extends State<CustomPOSAppBar> {
               ),
               IconButton(
                 icon: const Icon(Icons.logout, color: Colors.white),
-                onPressed: () async {
-                  await WebRealtimeService.instance.dispose();
-                  await SimpleAuthService.instance.logout();
-                  if (!mounted) {
-                    return;
-                  }
-                  Navigator.of(context, rootNavigator: true)
-                      .popUntil((route) => route.isFirst);
-                },
+                onPressed: () => logoutToLogin(context),
               ),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 10),

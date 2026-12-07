@@ -158,13 +158,20 @@ class SimpleAuthService {
   }
 
   Future<void> logout() async {
-    if (!SupabaseProjectConfig.isConfigured) {
-      isLoggedIn.value = false;
-      isPasswordRecovery.value = false;
-      return;
-    }
-    await Supabase.instance.client.auth.signOut();
     isPasswordRecovery.value = false;
+    // After an offline login there is no Supabase session, so no signedOut
+    // event would arrive to clear isLoggedIn: do it here in every case.
+    // (signOut can also throw when the network is down.)
+    try {
+      if (SupabaseProjectConfig.isConfigured &&
+          Supabase.instance.client.auth.currentSession != null) {
+        await Supabase.instance.client.auth.signOut();
+      }
+    } catch (e) {
+      print('Logout error: $e');
+    } finally {
+      isLoggedIn.value = false;
+    }
   }
 
   Future<void> dispose() async {

@@ -85,7 +85,7 @@ Navigation is 100% imperative (`Navigator.push(MaterialPageRoute(...))`) — the
 Primarily **`flutter_bloc`/Cubit**, plus plain `setState` for per-page local UI state, and `ValueNotifier` for auth. Four Cubits are registered at boot in `main.dart` via `MultiBlocProvider`:
 
 - **`StoreCubit extends Cubit<int>`** — active store id (1 or 2), persisted to Hive meta. Drives `MyColors` theming.
-- **`ModeCubit extends Cubit<AppMode>`** (`online`/`offline`) — drives `SyncService`/`WebRealtimeService` online state and gates the offline login bypass.
+- **`ModeCubit extends Cubit<AppMode>`** (`online`/`offline`) — persisted to Hive meta (`app_mode`) and applied in `main()` before anything syncs; a root `BlocListener` in `main.dart` forwards changes to `SyncService.setOnline` / `WebRealtimeService.setOnline`. Offline is a hard gate: `SyncService.triggerSync` refuses to run, including the direct syncs every write triggers, so changes just queue in `sync_outbox`. It also selects the offline login path. Switching to online after an offline login (no Supabase session) prompts the user to log in online (`promptOnlineLogin` in `components/sync_status_indicator.dart`).
 - **`NotificationCubit`** — loads stock/system notifications for the bell icon in the app bar.
 - **`ImportCubit`** — runs the AI image-import background process and emits success/failure.
 
@@ -117,6 +117,7 @@ Supabase (remote) → SyncService pull → local D*Table rows (last-writer-wins 
 - **`WebRealtimeService`** (web only) opens a Postgres-changes channel per table and triggers a full `SyncService` resync on any remote change.
 - Every synced row carries `sync_id` (UUID v4), `sync_status` (`pending`/`synced`), `updated_at`, `last_synced_at`, `device_id` — this is how foreign keys (e.g. `invoice.customer_id`) get remapped correctly across devices with different local integer ids.
 - `LocalSaleService.sellCart` and `CustomerAccountService.recordDebtPayment` wrap their multi-table writes in a single Hive transaction before queuing sync entries.
+- **Sync status**: `SyncService.status` (`ValueNotifier<SyncStatus>`: offline / signedOut / syncing / failed / pending / synced, plus the outbox count and last error) drives `SyncStatusIndicator` in the app bar. `triggerSync` refreshes it even when it declines to run, so the pending count stays current offline.
 
 See [OPTIMIZATIONS.md](OPTIMIZATIONS.md) for the concrete inefficiencies in this layer (full-table scans instead of indexed lookups, non-incremental sync pulls, N+1 patterns in CSV/AI import).
 

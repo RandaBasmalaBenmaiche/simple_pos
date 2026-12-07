@@ -1,11 +1,7 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:simple_pos/components/myAppBar.dart';
 import 'package:simple_pos/components/storeSwitchToggle.dart';
 import 'package:simple_pos/components/mode_switch_toggle.dart';
-import 'package:simple_pos/services/cubits/mode_cubit.dart';
-import 'package:simple_pos/services/sync/sync_service.dart';
-import 'package:simple_pos/services/supabase/web_realtime_service.dart';
 import 'package:simple_pos/pages/customers.dart';
 import 'package:simple_pos/pages/history.dart';
 import 'package:simple_pos/pages/overview.dart';
@@ -37,105 +33,98 @@ class _LandingState extends State<Landing> {
   Widget build(BuildContext context) {
     final isMobile = MediaQuery.of(context).size.width < 600;
 
-    return BlocListener<ModeCubit, AppMode>(
-      listener: (context, mode) {
-        final isOnline = mode == AppMode.online;
-        SyncService.instance.setOnline(isOnline);
-        WebRealtimeService.instance.setOnline(isOnline);
-      },
-      child: Scaffold(
-        appBar: const CustomPOSAppBar(showReturnButton: false),
-        body: SizedBox(
-          width: double.infinity,
-          height: double.infinity,
-          child: Column(
-            children: [
-              const StoreToggle(),
-              const ModeToggle(),
-              Flexible(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        MyIconButton(
-                          onPressed: () {
-                            PriceDialog.show(
-                              context: context,
-                              title: "ادخل الكود الخاص بالسلعة",
-                              onSubmit: (_) {},
-                            );
-                          },
-                          imagePath: "assets/icons/price.png",
-                          text: "الثمن",
-                          showText: !isMobile,
-                        ),
-                        MyIconButton(
-                          onPressed: () {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(builder: (context) => const POSPage()),
-                            );
-                          },
-                          imagePath: "assets/icons/sell.png",
-                          text: "بيع",
-                          showText: !isMobile,
-                        ),
-                        MyIconButton(
-                          onPressed: () {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(builder: (context) => const POSPageCustomers()),
-                            );
-                          },
-                          imagePath: "assets/icons/customers.png",
-                          text: "الزبائن",
-                          showText: !isMobile,
-                        ),
-                      ],
-                    ),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        MyIconButton(
-                          onPressed: () {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(builder: (context) => const POSPageStock()),
-                            );
-                          },
-                          imagePath: "assets/icons/stock.png",
-                          text: "المخزن",
-                          showText: !isMobile,
-                        ),
-                        MyIconButton(
-                          onPressed: _showPrivateSpaceDialog,
-                          imagePath: "assets/icons/locked.png",
-                          text: "الفضاء الخاص",
-                          showText: !isMobile,
-                        ),
-                        MyIconButton(
-                          onPressed: () {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(builder: (context) => const POSPageHistorique()),
-                            );
-                          },
-                          imagePath: "assets/icons/history.png",
-                          text: "تاريخ المبيعات",
-                          showText: !isMobile,
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
+    return Scaffold(
+      appBar: const CustomPOSAppBar(showReturnButton: false),
+      body: SizedBox(
+        width: double.infinity,
+        height: double.infinity,
+        child: Column(
+          children: [
+            const StoreToggle(),
+            const ModeToggle(),
+            Flexible(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      MyIconButton(
+                        onPressed: () {
+                          PriceDialog.show(
+                            context: context,
+                            title: "ادخل الكود الخاص بالسلعة",
+                            onSubmit: (_) {},
+                          );
+                        },
+                        imagePath: "assets/icons/price.png",
+                        text: "الثمن",
+                        showText: !isMobile,
+                      ),
+                      MyIconButton(
+                        onPressed: () {
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(builder: (context) => const POSPage()),
+                          );
+                        },
+                        imagePath: "assets/icons/sell.png",
+                        text: "بيع",
+                        showText: !isMobile,
+                      ),
+                      MyIconButton(
+                        onPressed: () {
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(builder: (context) => const POSPageCustomers()),
+                          );
+                        },
+                        imagePath: "assets/icons/customers.png",
+                        text: "الزبائن",
+                        showText: !isMobile,
+                      ),
+                    ],
+                  ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      MyIconButton(
+                        onPressed: () {
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(builder: (context) => const POSPageStock()),
+                          );
+                        },
+                        imagePath: "assets/icons/stock.png",
+                        text: "المخزن",
+                        showText: !isMobile,
+                      ),
+                      MyIconButton(
+                        onPressed: _showPrivateSpaceDialog,
+                        imagePath: "assets/icons/locked.png",
+                        text: "الفضاء الخاص",
+                        showText: !isMobile,
+                      ),
+                      MyIconButton(
+                        onPressed: () {
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(builder: (context) => const POSPageHistorique()),
+                          );
+                        },
+                        imagePath: "assets/icons/history.png",
+                        text: "تاريخ المبيعات",
+                        showText: !isMobile,
+                      ),
+                    ],
+                  ),
+                ],
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
