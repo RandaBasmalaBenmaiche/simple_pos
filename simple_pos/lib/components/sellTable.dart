@@ -27,7 +27,16 @@ class _POSItemsTableState extends State<POSItemsTable> {
   final Map<String, FocusNode> _focusNodes = {};
   final ScrollController _verticalController = ScrollController();
 
+  /// Width of the delete button column (header spacer included).
+  static const double _deleteWidth = 110;
+
   String _itemKey(Map<String, dynamic> item, int index) {
+    // CheckoutCart gives every line a stable id: the quantity fields stay
+    // attached to the right row when a line above is removed.
+    final lineId = item['line_id'];
+    if (lineId != null) {
+      return 'line:$lineId';
+    }
     final id = item['id'];
     if (id != null) {
       return 'id:$id';
@@ -126,7 +135,7 @@ class _POSItemsTableState extends State<POSItemsTable> {
                 Expanded(flex: 2, child: Text("الكمية", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 18))),
                 Expanded(flex: 2, child: Text("السعر", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 18))),
                 Expanded(flex: 2, child: Text("الإجمالي", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 18))),
-                SizedBox(width: 48),
+                SizedBox(width: _deleteWidth),
               ],
             ),
           ),
@@ -227,20 +236,34 @@ class _POSItemsTableState extends State<POSItemsTable> {
                       Expanded(
                         flex: 2,
                         child: Text(
-                          DisplayFormatters.price(price),
-                          style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 16),
+                          "${DisplayFormatters.price(price)} دج",
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 20,
+                            color: MyColors.mainColor(context),
+                          ),
                         ),
                       ),
                       Expanded(
                         flex: 2,
                         child: Text(
-                          DisplayFormatters.price(total),
-                          style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 16),
+                          "${DisplayFormatters.price(total)} دج",
+                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 20),
                         ),
                       ),
-                      IconButton(
-                        icon: const Icon(Icons.delete, color: Colors.red),
-                        onPressed: () => widget.onDelete(index),
+                      SizedBox(
+                        width: _deleteWidth,
+                        child: FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: Colors.red.shade700,
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 14),
+                            textStyle: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                          ),
+                          icon: const Icon(Icons.delete),
+                          label: const Text("حذف"),
+                          onPressed: () => widget.onDelete(index),
+                        ),
                       ),
                     ],
                   ),

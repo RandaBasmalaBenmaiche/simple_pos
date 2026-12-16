@@ -15,10 +15,12 @@ import 'package:simple_pos/components/sellTable.dart';
 import 'package:simple_pos/components/addCustomerDialog.dart';
 import 'package:simple_pos/components/phone_scanner_dialog.dart';
 import 'package:simple_pos/services/local_database/model/tablecustomers.dart';
+import 'package:simple_pos/services/checkout/checkout_cart.dart';
 import 'package:simple_pos/services/cubits/storeCubit.dart';
 import 'package:simple_pos/services/cubits/notification_cubit.dart';
 import 'package:simple_pos/services/formatters/display_formatters.dart';
 import 'package:simple_pos/services/local_database/model/tablestock.dart';
+import 'package:simple_pos/services/pos_api/pos_api_handler.dart';
 import 'package:simple_pos/services/pos_api/pos_api_protocol.dart';
 import 'package:simple_pos/services/pos_api/pos_api_server.dart';
 import 'package:simple_pos/services/sync/sync_service.dart';
@@ -39,8 +41,7 @@ class _POSPageState extends State<POSPage> {
   final TextEditingController quantityController = TextEditingController();
   final TextEditingController payingController = TextEditingController();
 
-  List<Map<String, dynamic>> items = [];
-  double total = 0;
+  final CheckoutCart _cart = CheckoutCart();
   final FocusNode codeFocusNode = FocusNode();
   final FocusNode nameFocusNode = FocusNode();
   final FocusNode quantityFocusNode = FocusNode();
@@ -54,6 +55,12 @@ class _POSPageState extends State<POSPage> {
   int? _previousStoreId; // Track store to clear cart on switch
   final LocalSaleService _localSaleService = LocalSaleService();
   StreamSubscription<Set<String>>? _realtimeSub;
+  late final _CheckoutApi _checkoutApi = _CheckoutApi(this);
+  Timer? _publishTimer;
+
+  /// True while a sale is being recorded: the sell buttons and the phone's
+  /// cart changes wait, so nothing is sold twice or lost when the cart clears.
+  bool _selling = false;
 
   // Selected client info
   Map<String, dynamic>? _selectedClient;
@@ -98,7 +105,7 @@ class _POSPageState extends State<POSPage> {
 
     if (!mounted) return;
     try {
-      _addProductToCart(product, quantity, byName: isName);
+      _changeCart(() => _cart.add(product!, quantity, byName: isName));
       setState(_clearInputs);
     } on PosApiException catch (e) {
       if (!mounted) return;
@@ -122,73 +129,38 @@ class _POSPageState extends State<POSPage> {
     );
   }
 
-  /// Adds [quantity] of [product] to the cart (merging with its line if it
-  /// is already there). Shared by the keyboard/button path and the phone
-  /// scanner. Returns the cart line; throws [PosApiException] when there
-  /// isn't enough stock.
-  Map<String, dynamic> _addProductToCart(
-    Map<String, dynamic> product,
-    int quantity, {
-    required bool byName,
-  }) {
-    final codeBar = product['productCodeBar']?.toString() ?? '';
-    final name = product['productName']?.toString() ?? 'بدون اسم';
-    final price = double.tryParse(product['productPrice']?.toString() ?? '') ?? 0.0;
-    final buyingPrice = double.tryParse(product['productBuyingPrice']?.toString() ?? '0') ?? 0.0;
-    final availableStock = int.tryParse(product['productQuantity']?.toString() ?? '0') ?? 0;
+  /// Applies [change] to the cart, redraws, and pushes the new cart to the
+  /// phone scanners shortly after. If [change] throws, nothing changed.
+  T _changeCart<T>(T Function() change) {
+    final result = change();
+    setState(() {});
+    _publishCartSoon();
+    return result;
+  }
 
-    if (quantity > availableStock) {
-      throw PosApiException(
-        PosApiErrors.insufficientStock,
-        "الكمية المطلوبة ($quantity) تفوق الكمية المتوفرة ($availableStock)",
+  /// Coalesces bursts (typing a quantity) into one push.
+  void _publishCartSoon() {
+    _publishTimer?.cancel();
+    _publishTimer = Timer(const Duration(milliseconds: 200), () {
+      PosApiServer.instance.publishCart(_cart.snapshot());
+    });
+  }
+
+  void _ensureCheckoutUsable() {
+    if (!mounted) {
+      throw const PosApiException(PosApiErrors.checkoutClosed, 'صفحة البيع مغلقة');
+    }
+    if (_selling) {
+      throw const PosApiException(
+        PosApiErrors.checkoutBusy,
+        'جارٍ إتمام البيع، أعد المحاولة بعد لحظة',
       );
     }
-
-    final existIndex = items.indexWhere(
-      (p) => byName ? p['productName'] == name : p['productCodeBar'] == codeBar,
-    );
-
-    if (existIndex != -1) {
-      final currentQty = int.tryParse(items[existIndex]['productQuantity']?.toString() ?? '0') ?? 0;
-      final newQty = currentQty + quantity;
-      if (newQty > availableStock) {
-        throw PosApiException(
-          PosApiErrors.insufficientStock,
-          "الكمية في السلة تفوق الكمية المتوفرة ($availableStock)",
-        );
-      }
-      // A new Map for the updated line so Flutter's diffing sees the change.
-      final updatedItem = Map<String, dynamic>.from(items[existIndex]);
-      updatedItem['productQuantity'] = newQty.toString();
-      updatedItem['total'] = (newQty * price).toStringAsFixed(2);
-      setState(() {
-        items[existIndex] = updatedItem;
-        _updateTotal();
-      });
-      return updatedItem;
-    }
-
-    final itemTotal = price * quantity;
-    final item = <String, dynamic>{
-      "productCodeBar": codeBar,
-      "productName": name,
-      "productPrice": price.toStringAsFixed(2),
-      "productBuyingPrice": buyingPrice.toStringAsFixed(2),
-      "productQuantity": quantity.toString(),
-      "total": itemTotal.toStringAsFixed(2),
-    };
-    setState(() {
-      items.add(item);
-      total += itemTotal;
-    });
-    return item;
   }
 
   /// A barcode scanned on the phone app (POS API `cart_add`).
   Future<Map<String, dynamic>> _remoteCartAdd(String code, int quantity) async {
-    if (!mounted) {
-      throw const PosApiException(PosApiErrors.checkoutClosed, 'صفحة البيع مغلقة');
-    }
+    _ensureCheckoutUsable();
     final store = BlocProvider.of<StoreCubit>(context, listen: false).state;
     var product = await DStockTable().getProductByCode(code, store);
     if (product == null) {
@@ -201,11 +173,14 @@ class _POSPageState extends State<POSPage> {
     if (product == null) {
       throw const PosApiException(PosApiErrors.notFound, 'المنتج غير موجود في قاعدة البيانات');
     }
+    // The page may have closed or started a sale meanwhile.
     if (!mounted) {
       throw const PosApiException(PosApiErrors.checkoutClosed, 'صفحة البيع مغلقة');
     }
+    _ensureCheckoutUsable();
 
-    final line = _addProductToCart(product, quantity, byName: false);
+    final found = product;
+    final line = _changeCart(() => _cart.add(found, quantity, byName: false));
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
       duration: const Duration(seconds: 2),
       content: Text("📱 تمت إضافة ${line['productName']} × $quantity"),
@@ -214,8 +189,26 @@ class _POSPageState extends State<POSPage> {
       'name': line['productName'],
       'price': double.tryParse(line['productPrice']?.toString() ?? '') ?? 0,
       'cart_quantity': int.tryParse(line['productQuantity']?.toString() ?? '') ?? quantity,
-      'cart_total': total,
+      'cart_total': _cart.total,
+      'cart': _cart.snapshot(),
     };
+  }
+
+  /// A line removed on the phone app (POS API `cart_remove`).
+  Future<Map<String, dynamic>> _remoteCartRemove(String lineId) async {
+    _ensureCheckoutUsable();
+    String? name;
+    for (final item in _cart.items) {
+      if (item['line_id'] == lineId) name = item['productName']?.toString();
+    }
+    final removed = name != null && _changeCart(() => _cart.removeLine(lineId));
+    if (removed) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        duration: const Duration(seconds: 2),
+        content: Text("📱 تم حذف $name من السلة"),
+      ));
+    }
+    return {'removed': removed, 'cart': _cart.snapshot()};
   }
 
   void _clearInputs() {
@@ -224,32 +217,28 @@ class _POSPageState extends State<POSPage> {
     quantityController.clear();
   }
 
-  void _updateTotal() {
-    total = items.fold<double>(
-      0.0,
-      (sum, item) {
-        final itemTotal = double.tryParse(item['total']?.toString() ?? '0') ?? 0.0;
-        return sum + itemTotal;
-      },
-    );
-  }
-
   Future<void> sellItems(int store) async {
     await _commitSale(store: store);
   }
 
   Future<int?> _commitSale({required int store, double? paidAmount}) async {
-    if (items.isEmpty) {
+    if (_cart.isEmpty || _selling) {
       return null;
     }
 
     try {
-      final result = await _localSaleService.sellCart(
-        storeId: store,
-        items: List<Map<String, dynamic>>.from(items),
-        customer: _selectedClient,
-        paidAmount: paidAmount,
-      );
+      final LocalSaleResult result;
+      _selling = true;
+      try {
+        result = await _localSaleService.sellCart(
+          storeId: store,
+          items: List<Map<String, dynamic>>.from(_cart.items),
+          customer: _selectedClient,
+          paidAmount: paidAmount,
+        );
+      } finally {
+        _selling = false;
+      }
 
       if (mounted) {
         context.read<NotificationCubit>().refreshNotifications(store);
@@ -259,9 +248,8 @@ class _POSPageState extends State<POSPage> {
         return result.invoiceId;
       }
 
-      setState(() {
-        items.clear();
-        total = 0;
+      _changeCart(() {
+        _cart.clear();
         _selectedClient = null;
         payingController.clear();
       });
@@ -319,7 +307,7 @@ class _POSPageState extends State<POSPage> {
       }
     });
     // Barcodes scanned on the phone app land in this cart while it's open.
-    PosApiServer.instance.setCheckout(_remoteCartAdd);
+    PosApiServer.instance.setCheckout(_checkoutApi);
   }
 
   @override
@@ -328,9 +316,8 @@ class _POSPageState extends State<POSPage> {
     final currentStoreId = context.watch<StoreCubit>().state;
     // Clear cart and reload items when switching stores
     if (_previousStoreId != null && _previousStoreId != currentStoreId) {
-      setState(() {
-        items.clear();
-        total = 0;
+      _changeCart(() {
+        _cart.clear();
         _selectedClient = null;
       });
       _loadItems();
@@ -349,7 +336,8 @@ class _POSPageState extends State<POSPage> {
     quantityFocusNode.dispose();
     keyboardFocusNode.dispose();
     _realtimeSub?.cancel();
-    PosApiServer.instance.releaseCheckout(_remoteCartAdd);
+    _publishTimer?.cancel();
+    PosApiServer.instance.releaseCheckout(_checkoutApi);
     super.dispose();
   }
 
@@ -519,22 +507,16 @@ class _POSPageState extends State<POSPage> {
                 child: SizedBox(
                   height: MediaQuery.of(context).size.height * 0.85,
                   child: POSItemsTable(
-                    items: items,
+                    items: _cart.items,
                     sellItems: () async => await sellItems(currentStoreId),
                     onQuantityChanged: (index, newQuantity) {
-                      setState(() {
-                        items[index]["productQuantity"] = newQuantity;
-                        items[index]["total"] = ((int.tryParse(items[index]['productQuantity'] ?? '0') ?? 0) *
-                                (double.tryParse(items[index]['productPrice'] ?? '0') ?? 0))
-                            .toStringAsFixed(2);
-                        _updateTotal();
-                      });
+                      _changeCart(() => _cart.setQuantity(
+                            index,
+                            int.tryParse(newQuantity) ?? 0,
+                          ));
                     },
                     onDelete: (index) {
-                      setState(() {
-                        items.removeAt(index);
-                        _updateTotal();
-                      });
+                      _changeCart(() => _cart.removeAt(index));
                     },
                   ),
                 ),
@@ -546,19 +528,8 @@ class _POSPageState extends State<POSPage> {
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
-                    Container(
-                      decoration: BoxDecoration(
-                        color: MyColors.secondColor(context),
-                        borderRadius: BorderRadius.circular(15),
-                      ),
-                      child: Text(
-                        " المبلغ الكلي:    دج${DisplayFormatters.price(total)}",
-                        style: const TextStyle(
-                          fontSize: 35,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ),
+                    Flexible(child: _TotalBox(total: _cart.total)),
+                    const SizedBox(width: 16),
                     Row(
                       children: [
                         CustomActionButton(
@@ -584,7 +555,7 @@ class _POSPageState extends State<POSPage> {
                             } else {
                               showPayingAmountDialog(
                                   context, payingController, (amount) async {
-                                if (amount > total) {
+                                if (amount > _cart.total) {
                                   ScaffoldMessenger.of(context).showSnackBar(
                                     const SnackBar(
                                       content: Text("المبلغ المدفوع أكبر من مجموع الفاتورة"),
@@ -670,4 +641,70 @@ class _PhoneScannerIndicator extends StatelessWidget {
       },
     );
   }
+}
+
+/// The cart total, big and in a color that stands out, for cashiers who
+/// read little: "المبلغ الكلي" and the amount.
+class _TotalBox extends StatelessWidget {
+  const _TotalBox({required this.total});
+
+  final double total;
+
+  /// Deep orange: unlike both store themes (purple, green), and not the red
+  /// of errors and delete buttons.
+  static const color = Color(0xFFE65100);
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
+      decoration: BoxDecoration(
+        color: color,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+              "المبلغ الكلي",
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 32,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            const SizedBox(width: 24),
+            Text(
+              "${DisplayFormatters.price(total)} دج",
+              textDirection: TextDirection.rtl,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 48,
+                fontWeight: FontWeight.w900,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// What the POS API's phone scanners can do to this page's cart.
+class _CheckoutApi implements PosCheckout {
+  _CheckoutApi(this._page);
+
+  final _POSPageState _page;
+
+  @override
+  Future<Map<String, dynamic>> add(String code, int quantity) =>
+      _page._remoteCartAdd(code, quantity);
+
+  @override
+  Future<Map<String, dynamic>> remove(String lineId) => _page._remoteCartRemove(lineId);
+
+  @override
+  Map<String, dynamic> cart() => _page._cart.snapshot();
 }

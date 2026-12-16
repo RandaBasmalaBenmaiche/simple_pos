@@ -27,6 +27,17 @@ class PosApiClient {
   /// Last channel problem, for display (null when fine).
   final ValueNotifier<String?> problem = ValueNotifier(null);
 
+  /// The latest known checkout cart of each station, by station id.
+  final ValueNotifier<Map<String, CartSnapshot>> carts = ValueNotifier(const {});
+
+  /// Keeps [cart] if it is newer than what we have for its station (pushes
+  /// and responses can arrive out of order).
+  void acceptCart(CartSnapshot? cart) {
+    if (cart == null || cart.stationId.isEmpty) return;
+    if (!cart.isNewerThan(carts.value[cart.stationId])) return;
+    carts.value = {...carts.value, cart.stationId: cart};
+  }
+
   int? get storeId => _storeId;
 
   Future<void> connect(int storeId) async {
@@ -42,6 +53,10 @@ class PosApiClient {
       ..onBroadcast(
         event: PosApiEvents.response,
         callback: (message) => _pending.complete(message),
+      )
+      ..onBroadcast(
+        event: PosApiEvents.cart,
+        callback: (message) => acceptCart(unwrapCartEvent(message)),
       )
       ..onPresenceSync((_) => _readStations(channel))
       ..subscribe((status, error) async {
@@ -122,6 +137,7 @@ class PosApiClient {
     _storeId = null;
     connected.value = false;
     stations.value = const [];
+    carts.value = const {};
     _pending.failAll(PosApiErrors.notConnected, 'انقطع الاتصال');
     if (channel != null) await _supabase.removeChannel(channel);
   }

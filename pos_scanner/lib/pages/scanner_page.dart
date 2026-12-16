@@ -40,7 +40,10 @@ class _HistoryEntry {
 
 /// The phone as a barcode scanner for one POS station.
 ///
-/// - البيع: every scan is added to the station's open checkout cart.
+/// - البيع: every scan is added to the station's open checkout cart, and the
+///   cart is shown as it is on the POS (price of each product, "حذف" to
+///   remove one, "المبلغ الكلي" in big). Against an older POS that can't send
+///   its cart, the scan history is shown instead.
 /// - المخزن: every scan shows the product, with "add quantity"; an unknown
 ///   code opens the "new product" form.
 ///
@@ -76,10 +79,49 @@ class _ScannerPageState extends State<ScannerPage> {
   DateTime _lastCodeAt = DateTime(0);
   Future<void> _queue = Future.value();
 
+  /// Whether the station can send its cart (null: not asked yet). False for
+  /// an older POS, which answers `cart_get` with `unknown_type`.
+  bool? _cartSupported;
+
+  /// Why the cart couldn't be loaded (null: fine), shown with a retry button.
+  String? _cartError;
+
+  /// Whether the station's checkout was open at the last channel update, to
+  /// reload the cart when it opens (or the connection comes back).
+  bool _checkoutWasOpen = false;
+
+  /// Lines being removed, so a second tap doesn't send twice.
+  final Set<String> _removing = {};
+
   PosApiClient get _client => widget.client;
+
+  PosStation? get _station {
+    for (final s in _client.stations.value) {
+      if (s.id == widget.stationId) return s;
+    }
+    return null;
+  }
+
+  bool get _checkoutOpen => _client.connected.value && (_station?.checkoutOpen ?? false);
+
+  @override
+  void initState() {
+    super.initState();
+    _client.stations.addListener(_onChannelChanged);
+    _client.connected.addListener(_onChannelChanged);
+    _onChannelChanged();
+  }
+
+  void _onChannelChanged() {
+    final open = _checkoutOpen;
+    if (open && !_checkoutWasOpen) unawaited(_requestCart());
+    _checkoutWasOpen = open;
+  }
 
   @override
   void dispose() {
+    _client.stations.removeListener(_onChannelChanged);
+    _client.connected.removeListener(_onChannelChanged);
     _camera.dispose();
     _manual.dispose();
     _manualFocus.dispose();
@@ -160,6 +202,7 @@ class _ScannerPageState extends State<ScannerPage> {
 
     if (result.ok) {
       ScanFeedback.success();
+      _client.acceptCart(result.cartOf(widget.stationId));
       final data = result.data;
       final name = data['name']?.toString() ?? entry.code;
       final price = (data['price'] as num?) ?? 0;
@@ -173,6 +216,86 @@ class _ScannerPageState extends State<ScannerPage> {
       ScanFeedback.error();
       entry.fail(_errorTitle(result), result.message);
     }
+  }
+
+  // ---- cart ----------------------------------------------------------------
+
+  /// Loads the station's cart (when its checkout opens, on reconnect, when
+  /// switching to sale mode, after a failed remove).
+  Future<void> _requestCart() async {
+    final result = await _client.send(widget.stationId, PosApiRequests.cartGet);
+    if (!mounted) return;
+    if (result.ok) {
+      _client.acceptCart(result.cartOf(widget.stationId));
+      setState(() {
+        _cartSupported = true;
+        _cartError = null;
+      });
+    } else if (result.errorCode == PosApiErrors.unknownType) {
+      setState(() => _cartSupported = false);
+    } else {
+      setState(() => _cartError = result.message.isEmpty ? _errorTitle(result) : result.message);
+    }
+  }
+
+  /// Asks for confirmation, then removes [line] from the station's cart.
+  Future<void> _confirmRemove(CartLine line) async {
+    if (_removing.contains(line.lineId)) return;
+    final confirmed = await _modal(() => _showRemoveDialog(line));
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _removing.add(line.lineId));
+    final result = await _client.send(
+      widget.stationId,
+      PosApiRequests.cartRemove,
+      {'line_id': line.lineId},
+    );
+    if (!mounted) return;
+    setState(() => _removing.remove(line.lineId));
+    if (result.ok) {
+      _client.acceptCart(result.cartOf(widget.stationId));
+      _toast('تم حذف ${line.name} من السلة');
+    } else {
+      ScanFeedback.error();
+      _toast(result.message.isEmpty ? _errorTitle(result) : result.message, error: true);
+      unawaited(_requestCart());
+    }
+  }
+
+  Future<bool?> _showRemoveDialog(CartLine line) {
+    return showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('حذف من السلة؟', style: TextStyle(fontWeight: FontWeight.bold)),
+        content: Text(
+          '${line.name}\n${formatPrice(line.price)}'
+          '${line.quantity > 1 ? '  × ${line.quantity}' : ''}',
+          style: const TextStyle(fontSize: 20),
+        ),
+        actionsAlignment: MainAxisAlignment.spaceBetween,
+        actions: [
+          OutlinedButton(
+            style: OutlinedButton.styleFrom(
+              minimumSize: const Size(100, 52),
+              textStyle: const TextStyle(fontSize: 18),
+            ),
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('لا'),
+          ),
+          FilledButton.icon(
+            style: FilledButton.styleFrom(
+              backgroundColor: Colors.red.shade700,
+              foregroundColor: Colors.white,
+              minimumSize: const Size(140, 52),
+              textStyle: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+            ),
+            onPressed: () => Navigator.of(context).pop(true),
+            icon: const Icon(Icons.delete),
+            label: const Text('نعم، احذف'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<PosApiResult> _addToCart(String code, int quantity) => _client.send(
@@ -274,6 +397,7 @@ class _ScannerPageState extends State<ScannerPage> {
   static String _errorTitle(PosApiResult result) => switch (result.errorCode) {
         PosApiErrors.notFound => 'منتج غير موجود',
         PosApiErrors.checkoutClosed => 'صفحة البيع مغلقة',
+        PosApiErrors.checkoutBusy => 'جارٍ إتمام البيع',
         PosApiErrors.insufficientStock => 'الكمية غير كافية',
         PosApiErrors.alreadyExists => 'المنتج موجود مسبقاً',
         PosApiErrors.invalid => 'بيانات غير صالحة',
@@ -365,7 +489,13 @@ class _ScannerPageState extends State<ScannerPage> {
                 child: _buildManualEntry(),
               ),
               const Divider(height: 1),
-              Expanded(child: _buildHistory(context)),
+              if (_showsCart) ...[
+                if (_history.isNotEmpty) _historyTile(context, _history.first, latest: true),
+                const Divider(height: 1),
+                Expanded(child: _buildCart(context, station)),
+                if (station?.checkoutOpen ?? false) _buildTotalBar(station!),
+              ] else
+                Expanded(child: _buildHistory(context)),
             ],
           ),
         );
@@ -387,7 +517,10 @@ class _ScannerPageState extends State<ScannerPage> {
             ButtonSegment(value: ScanMode.stock, label: Text('المخزن', maxLines: 1)),
           ],
           selected: {_mode},
-          onSelectionChanged: (s) => setState(() => _mode = s.single),
+          onSelectionChanged: (s) {
+            setState(() => _mode = s.single);
+            if (_mode == ScanMode.sale && _checkoutOpen) unawaited(_requestCart());
+          },
         ),
         if (_mode == ScanMode.sale)
           Row(
@@ -419,7 +552,10 @@ class _ScannerPageState extends State<ScannerPage> {
 
   Widget _buildCamera(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final height = (MediaQuery.sizeOf(context).height * 0.32).clamp(160.0, 320.0);
+    // Smaller while the cart is shown, to leave room for its lines and total.
+    final height = _showsCart
+        ? (MediaQuery.sizeOf(context).height * 0.25).clamp(140.0, 260.0)
+        : (MediaQuery.sizeOf(context).height * 0.32).clamp(160.0, 320.0);
     return SizedBox(
       height: height,
       width: double.infinity,
@@ -511,35 +647,206 @@ class _ScannerPageState extends State<ScannerPage> {
     return ListView.separated(
       itemCount: _history.length,
       separatorBuilder: (_, _) => const Divider(height: 1),
-      itemBuilder: (context, index) {
-        final entry = _history[index];
-        final latest = index == 0;
-        final (icon, color) = switch (entry.state) {
-          _EntryState.pending => (Icons.hourglass_top, theme.colorScheme.outline),
-          _EntryState.ok => (Icons.check_circle, Colors.green.shade700),
-          _EntryState.error => (Icons.error, theme.colorScheme.error),
-        };
-        final time = TimeOfDay.fromDateTime(entry.time).format(context);
-        return ListTile(
-          tileColor: latest ? color.withValues(alpha: 0.10) : null,
-          leading: entry.state == _EntryState.pending
-              ? const SizedBox.square(
-                  dimension: 24,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : Icon(icon, color: color),
-          title: Text(
-            entry.title,
-            style: latest ? const TextStyle(fontWeight: FontWeight.bold) : null,
+      itemBuilder: (context, index) =>
+          _historyTile(context, _history[index], latest: index == 0),
+    );
+  }
+
+  Widget _historyTile(BuildContext context, _HistoryEntry entry, {required bool latest}) {
+    final theme = Theme.of(context);
+    final (icon, color) = switch (entry.state) {
+      _EntryState.pending => (Icons.hourglass_top, theme.colorScheme.outline),
+      _EntryState.ok => (Icons.check_circle, Colors.green.shade700),
+      _EntryState.error => (Icons.error, theme.colorScheme.error),
+    };
+    final time = TimeOfDay.fromDateTime(entry.time).format(context);
+    return ListTile(
+      tileColor: latest ? color.withValues(alpha: 0.10) : null,
+      leading: entry.state == _EntryState.pending
+          ? const SizedBox.square(
+              dimension: 24,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : Icon(icon, color: color),
+      title: Text(
+        entry.title,
+        style: latest ? const TextStyle(fontWeight: FontWeight.bold) : null,
+      ),
+      subtitle: Text(
+        [
+          if (entry.detail != null && entry.detail!.isNotEmpty) entry.detail!,
+          '${entry.mode == ScanMode.sale ? 'بيع' : 'مخزن'} • ${entry.code} • $time',
+        ].join('\n'),
+      ),
+      isThreeLine: entry.detail != null && entry.detail!.isNotEmpty,
+      onTap: entry.state == _EntryState.pending ? null : () => _enqueueAgain(entry),
+    );
+  }
+
+  /// Sale mode shows the station's cart, unless the station is an older POS
+  /// that can't send it.
+  bool get _showsCart => _mode == ScanMode.sale && _cartSupported != false;
+
+  Widget _buildCart(BuildContext context, PosStation? station) {
+    final theme = Theme.of(context);
+    if (station == null || !station.checkoutOpen) {
+      // The status banner above says why.
+      return const SizedBox.shrink();
+    }
+    return ValueListenableBuilder<Map<String, CartSnapshot>>(
+      valueListenable: _client.carts,
+      builder: (context, carts, _) {
+        final cart = carts[widget.stationId];
+        if (cart == null) {
+          final error = _cartError;
+          if (error == null) return const Center(child: CircularProgressIndicator());
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(error, textAlign: TextAlign.center, style: theme.textTheme.titleMedium),
+                  const SizedBox(height: 12),
+                  FilledButton.icon(
+                    onPressed: () {
+                      setState(() => _cartError = null);
+                      unawaited(_requestCart());
+                    },
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('إعادة المحاولة'),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+        if (cart.lines.isEmpty) {
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Text(
+                'السلة فارغة.\nوجّه الكاميرا نحو الباركود لإضافة منتج.',
+                textAlign: TextAlign.center,
+                style: theme.textTheme.titleMedium,
+              ),
+            ),
+          );
+        }
+        // Newest first: the product just scanned is at the top.
+        final lines = cart.lines.reversed.toList();
+        return ListView.separated(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          itemCount: lines.length,
+          separatorBuilder: (_, _) => const Divider(height: 1),
+          itemBuilder: (context, index) => _cartLineTile(context, lines[index]),
+        );
+      },
+    );
+  }
+
+  Widget _cartLineTile(BuildContext context, CartLine line) {
+    final theme = Theme.of(context);
+    final removing = _removing.contains(line.lineId);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  line.name,
+                  style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 2),
+                Text.rich(
+                  TextSpan(
+                    children: [
+                      TextSpan(
+                        text: formatPrice(line.price),
+                        style: TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.w900,
+                          color: theme.colorScheme.primary,
+                        ),
+                      ),
+                      if (line.quantity > 1)
+                        TextSpan(
+                          text: '  × ${line.quantity}  =  ${formatPrice(line.total)}',
+                          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
           ),
-          subtitle: Text(
-            [
-              if (entry.detail != null && entry.detail!.isNotEmpty) entry.detail!,
-              '${entry.mode == ScanMode.sale ? 'بيع' : 'مخزن'} • ${entry.code} • $time',
-            ].join('\n'),
+          const SizedBox(width: 8),
+          FilledButton.icon(
+            style: FilledButton.styleFrom(
+              backgroundColor: Colors.red.shade700,
+              foregroundColor: Colors.white,
+              minimumSize: const Size(96, 48),
+              textStyle: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+            ),
+            onPressed: removing ? null : () => _confirmRemove(line),
+            icon: removing
+                ? const SizedBox.square(
+                    dimension: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                  )
+                : const Icon(Icons.delete),
+            label: const Text('حذف'),
           ),
-          isThreeLine: entry.detail != null && entry.detail!.isNotEmpty,
-          onTap: entry.state == _EntryState.pending ? null : () => _enqueueAgain(entry),
+        ],
+      ),
+    );
+  }
+
+  /// "المبلغ الكلي" in big white on deep orange, the color the POS uses.
+  Widget _buildTotalBar(PosStation station) {
+    return ValueListenableBuilder<Map<String, CartSnapshot>>(
+      valueListenable: _client.carts,
+      builder: (context, carts, _) {
+        final total = carts[station.id]?.total ?? 0;
+        return Container(
+          width: double.infinity,
+          color: const Color(0xFFE65100),
+          child: SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              child: Row(
+                children: [
+                  const Text(
+                    'المبلغ الكلي',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 22,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: AlignmentDirectional.centerEnd,
+                      child: Text(
+                        formatPrice(total),
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 32,
+                          fontWeight: FontWeight.w900,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         );
       },
     );

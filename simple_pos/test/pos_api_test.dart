@@ -10,6 +10,24 @@ import 'package:simple_pos/services/local_database/model/tablestock.dart';
 import 'package:simple_pos/services/pos_api/pos_api_handler.dart';
 import 'package:simple_pos/services/pos_api/pos_api_protocol.dart';
 
+/// A checkout page stand-in: records calls, answers from the callbacks.
+class FakeCheckout implements PosCheckout {
+  FakeCheckout({this.onAdd, this.onRemove});
+
+  Future<Map<String, dynamic>> Function(String code, int quantity)? onAdd;
+  Future<Map<String, dynamic>> Function(String lineId)? onRemove;
+  Map<String, dynamic> snapshot = {'version': 1, 'total': 0.0, 'lines': []};
+
+  @override
+  Future<Map<String, dynamic>> add(String code, int quantity) => onAdd!(code, quantity);
+
+  @override
+  Future<Map<String, dynamic>> remove(String lineId) => onRemove!(lineId);
+
+  @override
+  Map<String, dynamic> cart() => snapshot;
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -145,13 +163,13 @@ void main() {
     expect(closed['error_code'], PosApiErrors.checkoutClosed);
 
     final calls = <(String, int)>[];
-    handler.cartAdd = (code, quantity) async {
+    handler.checkout = FakeCheckout(onAdd: (code, quantity) async {
       calls.add((code, quantity));
       if (code == 'missing') {
         throw const PosApiException(PosApiErrors.notFound, 'المنتج غير موجود');
       }
       return {'name': 'Lait', 'price': 120, 'cart_quantity': quantity};
-    };
+    });
     expect(handler.stationInfo['checkout_open'], isTrue);
 
     final added = await send(PosApiRequests.cartAdd, {'code': '111', 'quantity': 2});
@@ -165,6 +183,61 @@ void main() {
     expect(fractional['error_code'], PosApiErrors.invalid);
 
     expect(calls, [('111', 2), ('missing', 1)]);
+  });
+
+  test('cart_get needs an open checkout and returns its cart', () async {
+    final closed = await send(PosApiRequests.cartGet);
+    expect(closed['error_code'], PosApiErrors.checkoutClosed);
+
+    final checkout = FakeCheckout()
+      ..snapshot = {
+        'version': 7,
+        'total': 240.0,
+        'lines': [
+          {'line_id': 'L1', 'code': '111', 'name': 'Lait', 'price': 120.0, 'quantity': 2, 'total': 240.0},
+        ],
+      };
+    handler.checkout = checkout;
+    final open = await send(PosApiRequests.cartGet);
+    expect(open['ok'], isTrue);
+    expect(open['data'], {'cart': checkout.snapshot});
+  });
+
+  test('cart_remove validates the line id and forwards to the checkout', () async {
+    final closed = await send(PosApiRequests.cartRemove, {'line_id': 'L1'});
+    expect(closed['error_code'], PosApiErrors.checkoutClosed);
+
+    final removed = <String>[];
+    handler.checkout = FakeCheckout(onRemove: (lineId) async {
+      removed.add(lineId);
+      return {'removed': lineId == 'L1', 'cart': {'version': 2, 'total': 0.0, 'lines': []}};
+    });
+
+    final missingId = await send(PosApiRequests.cartRemove, {'line_id': '  '});
+    expect(missingId['error_code'], PosApiErrors.invalid);
+
+    final ok = await send(PosApiRequests.cartRemove, {'line_id': 'L1'});
+    expect(ok['ok'], isTrue);
+    expect(ok['data']['removed'], isTrue);
+
+    final gone = await send(PosApiRequests.cartRemove, {'line_id': 'L9'});
+    expect(gone['ok'], isTrue, reason: 'a line already gone is not an error');
+    expect(gone['data']['removed'], isFalse);
+
+    expect(removed, ['L1', 'L9']);
+  });
+
+  test('a busy checkout refusal reaches the client with its code', () async {
+    handler.checkout = FakeCheckout(
+      onAdd: (_, __) async =>
+          throw const PosApiException(PosApiErrors.checkoutBusy, 'جارٍ إتمام البيع'),
+      onRemove: (_) async =>
+          throw const PosApiException(PosApiErrors.checkoutBusy, 'جارٍ إتمام البيع'),
+    );
+    expect((await send(PosApiRequests.cartAdd, {'code': '111'}))['error_code'],
+        PosApiErrors.checkoutBusy);
+    expect((await send(PosApiRequests.cartRemove, {'line_id': 'L1'}))['error_code'],
+        PosApiErrors.checkoutBusy);
   });
 
   test('simultaneous requests run one at a time (no duplicate products)', () async {
@@ -183,10 +256,10 @@ void main() {
 
   test('a repeated request id is answered without running again', () async {
     var runs = 0;
-    handler.cartAdd = (code, quantity) async {
+    handler.checkout = FakeCheckout(onAdd: (code, quantity) async {
       runs++;
       return {'name': 'Lait', 'cart_quantity': runs};
-    };
+    });
 
     final first = await send(PosApiRequests.cartAdd, {'code': '111'}, 'retry-1');
     final second = await send(PosApiRequests.cartAdd, {'code': '111'}, 'retry-1');

@@ -163,6 +163,68 @@ void main() {
     });
   });
 
+  group('cart', () {
+    final pushed = {
+      'station_id': 'st-1',
+      'version': 1765880000000001,
+      'total': 240.5,
+      'lines': [
+        {'line_id': 'L1', 'code': '111', 'name': 'Lait', 'price': 120, 'quantity': 2, 'total': 240},
+        {'line_id': 'L2', 'code': '', 'name': 'Clou', 'price': '0.5', 'quantity': 1, 'total': 0.5},
+      ],
+    };
+
+    test('a pushed cart is read flat or nested under payload', () {
+      for (final message in [
+        pushed,
+        {'type': 'broadcast', 'event': 'cart', 'payload': pushed},
+        {'payload': {'payload': pushed}},
+      ]) {
+        final cart = unwrapCartEvent(message)!;
+        expect(cart.stationId, 'st-1');
+        expect(cart.version, 1765880000000001);
+        expect(cart.total, 240.5);
+        expect(cart.lines.map((l) => l.lineId), ['L1', 'L2']);
+        expect(cart.lines.first.price, 120);
+        expect(cart.lines.first.quantity, 2);
+        expect(cart.lines.last.price, 0.5, reason: 'numbers given as text are read');
+      }
+      expect(unwrapCartEvent({'payload': {'id': 'x'}}), isNull);
+      expect(unwrapCartEvent({'station_id': 'st-1'}), isNull, reason: 'no lines');
+    });
+
+    test('the cart in a response belongs to the station asked', () {
+      final result = PosApiResult.fromEnvelope({
+        'id': 'r1',
+        'ok': true,
+        'data': {
+          'removed': true,
+          'cart': {'version': 5, 'total': 0, 'lines': []},
+        },
+      });
+      final cart = result.cartOf('st-9')!;
+      expect(cart.stationId, 'st-9');
+      expect(cart.version, 5);
+      expect(cart.lines, isEmpty);
+
+      final old = PosApiResult.fromEnvelope({
+        'id': 'r2',
+        'ok': true,
+        'data': {'name': 'Lait', 'cart_total': 120},
+      });
+      expect(old.cartOf('st-9'), isNull, reason: 'an older POS sends no cart');
+    });
+
+    test('only a newer snapshot replaces the current one', () {
+      CartSnapshot at(int version) =>
+          CartSnapshot(stationId: 'st-1', version: version, total: 0, lines: const []);
+      expect(at(1).isNewerThan(null), isTrue);
+      expect(at(2).isNewerThan(at(1)), isTrue);
+      expect(at(1).isNewerThan(at(2)), isFalse, reason: 'a late push is dropped');
+      expect(at(2).isNewerThan(at(2)), isFalse);
+    });
+  });
+
   test('formatting', () {
     expect(formatQuantity(3.0), '3');
     expect(formatQuantity(2.5), '2.5');

@@ -9,6 +9,10 @@ String posApiTopic(int storeId) => 'pos-api:$storeId';
 abstract final class PosApiEvents {
   static const request = 'request';
   static const response = 'response';
+
+  /// Pushed by a station whenever its checkout cart changes:
+  /// `{station_id, version, total, lines}` (wrapped like an envelope).
+  static const cart = 'cart';
 }
 
 /// Request types.
@@ -16,6 +20,8 @@ abstract final class PosApiRequests {
   static const ping = 'ping';
   static const lookup = 'lookup';
   static const cartAdd = 'cart_add';
+  static const cartGet = 'cart_get';
+  static const cartRemove = 'cart_remove';
   static const createProduct = 'create_product';
   static const addStock = 'add_stock';
 }
@@ -27,6 +33,7 @@ abstract final class PosApiErrors {
   static const invalid = 'invalid';
   static const insufficientStock = 'insufficient_stock';
   static const checkoutClosed = 'checkout_closed';
+  static const checkoutBusy = 'checkout_busy';
   static const wrongStore = 'wrong_store';
   static const unknownType = 'unknown_type';
   static const internal = 'internal';

@@ -24,7 +24,7 @@ class PosApiServer {
   PosApiHandler? _handler;
   bool _online = true;
   int _storeId = 1;
-  CartAddCallback? _cartAdd;
+  PosCheckout? _checkout;
   bool _starting = false;
 
   /// Whether the channel is joined and requests are being served.
@@ -67,18 +67,35 @@ class PosApiServer {
     }
   }
 
-  /// Called by the checkout page: a callback while it is open, null when it
-  /// closes. Scanner "add to cart" requests are refused while it's null.
-  void setCheckout(CartAddCallback? cartAdd) {
-    _cartAdd = cartAdd;
-    _handler?.cartAdd = cartAdd;
+  /// Called by the checkout page: itself while it is open, null when it
+  /// closes. Scanner cart requests are refused while it's null.
+  void setCheckout(PosCheckout? checkout) {
+    _checkout = checkout;
+    _handler?.checkout = checkout;
     unawaited(_track());
   }
 
-  /// Called by the checkout page when it closes: clears [cartAdd] unless
+  /// Called by the checkout page when it closes: clears [checkout] unless
   /// another checkout registered since.
-  void releaseCheckout(CartAddCallback cartAdd) {
-    if (_cartAdd == cartAdd) setCheckout(null);
+  void releaseCheckout(PosCheckout checkout) {
+    if (_checkout == checkout) setCheckout(null);
+  }
+
+  /// Pushes the checkout's cart ([snapshot], see CheckoutCart.snapshot) to
+  /// the scanners, so a phone shows the cart as it is on the POS. Does
+  /// nothing while the channel isn't running; never throws.
+  Future<void> publishCart(Map<String, dynamic> snapshot) async {
+    final channel = _channel;
+    final handler = _handler;
+    if (channel == null || handler == null || !running.value) return;
+    try {
+      await channel.sendBroadcastMessage(
+        event: PosApiEvents.cart,
+        payload: wrapEnvelope({...snapshot, 'station_id': handler.stationId}),
+      );
+    } catch (e) {
+      logDebug('POS API cart push failed: $e');
+    }
   }
 
   Future<void> _start() async {
@@ -87,7 +104,7 @@ class PosApiServer {
       stationId: deviceId,
       label: 'نقطة البيع ${deviceId.substring(0, 4).toUpperCase()}',
       storeId: _storeId,
-    )..cartAdd = _cartAdd;
+    )..checkout = _checkout;
     _handler = handler;
 
     final channel = Supabase.instance.client.channel(

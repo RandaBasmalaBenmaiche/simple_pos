@@ -9,12 +9,17 @@ String posApiTopic(int storeId) => 'pos-api:$storeId';
 abstract final class PosApiEvents {
   static const request = 'request';
   static const response = 'response';
+
+  /// Pushed by a station whenever its checkout cart changes.
+  static const cart = 'cart';
 }
 
 abstract final class PosApiRequests {
   static const ping = 'ping';
   static const lookup = 'lookup';
   static const cartAdd = 'cart_add';
+  static const cartGet = 'cart_get';
+  static const cartRemove = 'cart_remove';
   static const createProduct = 'create_product';
   static const addStock = 'add_stock';
 }
@@ -25,6 +30,7 @@ abstract final class PosApiErrors {
   static const invalid = 'invalid';
   static const insufficientStock = 'insufficient_stock';
   static const checkoutClosed = 'checkout_closed';
+  static const checkoutBusy = 'checkout_busy';
   static const wrongStore = 'wrong_store';
   static const unknownType = 'unknown_type';
   static const internal = 'internal';
@@ -101,6 +107,81 @@ class ApiProduct {
       );
 }
 
+/// One line of a station's checkout cart.
+class CartLine {
+  const CartLine({
+    required this.lineId,
+    required this.code,
+    required this.name,
+    required this.price,
+    required this.quantity,
+    required this.total,
+  });
+
+  final String lineId;
+  final String code;
+  final String name;
+  final double price;
+  final int quantity;
+  final double total;
+
+  factory CartLine.fromJson(Map<String, dynamic> json) => CartLine(
+        lineId: json['line_id']?.toString() ?? '',
+        code: json['code']?.toString() ?? '',
+        name: json['name']?.toString() ?? '',
+        price: ApiProduct._d(json['price']),
+        quantity: ApiProduct._d(json['quantity']).round(),
+        total: ApiProduct._d(json['total']),
+      );
+}
+
+/// A station's checkout cart at one moment. [version] grows with every
+/// change: an older snapshot arriving late must not replace a newer one.
+class CartSnapshot {
+  const CartSnapshot({
+    required this.stationId,
+    required this.version,
+    required this.total,
+    required this.lines,
+  });
+
+  final String stationId;
+  final int version;
+  final double total;
+  final List<CartLine> lines;
+
+  /// From `{version, total, lines}` (a response's `cart`, with [stationId]
+  /// given) or a pushed cart event (which carries `station_id`).
+  factory CartSnapshot.fromJson(Map<String, dynamic> json, {String? stationId}) =>
+      CartSnapshot(
+        stationId: stationId ?? json['station_id']?.toString() ?? '',
+        version: ApiProduct._d(json['version']).toInt(),
+        total: ApiProduct._d(json['total']),
+        lines: [
+          if (json['lines'] is List)
+            for (final line in json['lines'] as List)
+              if (line is Map) CartLine.fromJson(Map<String, dynamic>.from(line)),
+        ],
+      );
+
+  /// Whether this snapshot should replace [current] (null: nothing yet).
+  bool isNewerThan(CartSnapshot? current) => current == null || version > current.version;
+}
+
+/// The cart inside a pushed `cart` broadcast: the map with `station_id` and
+/// `lines`, flat or nested under `payload` like [unwrapEnvelope].
+CartSnapshot? unwrapCartEvent(Map<String, dynamic> message) {
+  Object? current = message;
+  for (var depth = 0; depth < 3 && current is Map; depth++) {
+    final map = Map<String, dynamic>.from(current);
+    if (map['station_id'] != null && map['lines'] is List) {
+      return CartSnapshot.fromJson(map);
+    }
+    current = map['payload'];
+  }
+  return null;
+}
+
 /// The answer to a request.
 class PosApiResult {
   const PosApiResult._(this.ok, this.data, this.errorCode, this.message);
@@ -122,6 +203,12 @@ class PosApiResult {
 
   factory PosApiResult.failure(String code, String message) =>
       PosApiResult._(false, const {}, code, message);
+
+  /// The cart in a `cart_add` / `cart_get` / `cart_remove` answer from
+  /// [stationId]; null when absent (e.g. an older POS).
+  CartSnapshot? cartOf(String stationId) => data['cart'] is Map
+      ? CartSnapshot.fromJson(Map<String, dynamic>.from(data['cart'] as Map), stationId: stationId)
+      : null;
 
   ApiProduct? get product => data['product'] is Map
       ? ApiProduct.fromJson(Map<String, dynamic>.from(data['product'] as Map))

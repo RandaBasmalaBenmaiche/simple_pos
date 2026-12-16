@@ -4,13 +4,20 @@ import '../local_database/model/tablestock.dart';
 import '../utils/log.dart';
 import 'pos_api_protocol.dart';
 
-/// Adds [quantity] of the product with barcode [code] to the open checkout's
-/// cart. Returns `{name, price, cart_quantity}`; throws [PosApiException]
-/// (e.g. not found, insufficient stock).
-typedef CartAddCallback = Future<Map<String, dynamic>> Function(
-  String code,
-  int quantity,
-);
+/// The open checkout page, as the POS API sees it. Methods throw
+/// [PosApiException] to refuse (e.g. not found, insufficient stock, busy).
+abstract class PosCheckout {
+  /// Adds [quantity] of the product with barcode [code] to the cart.
+  /// Returns `{name, price, cart_quantity, cart_total, cart}`.
+  Future<Map<String, dynamic>> add(String code, int quantity);
+
+  /// Removes the cart line [lineId]. Returns `{removed, cart}`; `removed` is
+  /// false when the line was already gone.
+  Future<Map<String, dynamic>> remove(String lineId);
+
+  /// The cart: `{version, total, lines}` (see CheckoutCart.snapshot).
+  Map<String, dynamic> cart();
+}
 
 /// Executes POS API requests against the local database. Transport-free (the
 /// Realtime channel lives in PosApiServer), so it can be tested directly.
@@ -33,7 +40,7 @@ class PosApiHandler {
   int storeId;
 
   /// Set by the checkout page while it is open; null otherwise.
-  CartAddCallback? cartAdd;
+  PosCheckout? checkout;
 
   final DStockTable _stock;
 
@@ -44,7 +51,7 @@ class PosApiHandler {
   /// Completes when the previous request has finished.
   Future<void> _queue = Future.value();
 
-  bool get checkoutOpen => cartAdd != null;
+  bool get checkoutOpen => checkout != null;
 
   Map<String, dynamic> get stationInfo => {
         'station_id': stationId,
@@ -100,6 +107,10 @@ class PosApiHandler {
         return _lookup(payload);
       case PosApiRequests.cartAdd:
         return _cartAdd(payload);
+      case PosApiRequests.cartGet:
+        return Future.value({'cart': _openCheckout().cart()});
+      case PosApiRequests.cartRemove:
+        return _cartRemove(payload);
       case PosApiRequests.createProduct:
         return _createProduct(payload);
       case PosApiRequests.addStock:
@@ -124,19 +135,33 @@ class PosApiHandler {
     };
   }
 
-  Future<Map<String, dynamic>> _cartAdd(Map<String, dynamic> payload) {
-    final callback = cartAdd;
-    if (callback == null) {
+  PosCheckout _openCheckout() {
+    final open = checkout;
+    if (open == null) {
       throw const PosApiException(
         PosApiErrors.checkoutClosed,
         'صفحة البيع غير مفتوحة على نقطة البيع',
       );
     }
+    return open;
+  }
+
+  Future<Map<String, dynamic>> _cartAdd(Map<String, dynamic> payload) {
+    final open = _openCheckout();
     final quantity = _number(payload['quantity'], field: 'الكمية', fallback: 1);
     if (quantity < 1 || quantity != quantity.roundToDouble()) {
       throw const PosApiException(PosApiErrors.invalid, 'الكمية يجب أن تكون عدداً صحيحاً موجباً');
     }
-    return callback(_code(payload), quantity.toInt());
+    return open.add(_code(payload), quantity.toInt());
+  }
+
+  Future<Map<String, dynamic>> _cartRemove(Map<String, dynamic> payload) {
+    final open = _openCheckout();
+    final lineId = payload['line_id']?.toString().trim() ?? '';
+    if (lineId.isEmpty) {
+      throw const PosApiException(PosApiErrors.invalid, 'معرّف السطر مطلوب');
+    }
+    return open.remove(lineId);
   }
 
   Future<Map<String, dynamic>> _createProduct(Map<String, dynamic> payload) async {
