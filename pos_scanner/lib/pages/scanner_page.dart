@@ -42,7 +42,7 @@ class _HistoryEntry {
 ///
 /// - البيع: every scan is added to the station's open checkout cart, and the
 ///   cart is shown as it is on the POS (price of each product, "حذف" to
-///   remove one, "المبلغ الكلي" in big). Against an older POS that can't send
+///   remove one, "المبلغ الكلي" in big). A failed scan shows a red message. Against an older POS that can't send
 ///   its cart, the scan history is shown instead.
 /// - المخزن: every scan shows the product, with "add quantity"; an unknown
 ///   code opens the "new product" form.
@@ -215,6 +215,10 @@ class _ScannerPageState extends State<ScannerPage> {
     } else {
       ScanFeedback.error();
       entry.fail(_errorTitle(result), result.message);
+      // The history list isn't shown next to the cart: say it here.
+      if (_showsCart) {
+        _toast(result.message.isEmpty ? _errorTitle(result) : result.message, error: true);
+      }
     }
   }
 
@@ -490,8 +494,6 @@ class _ScannerPageState extends State<ScannerPage> {
               ),
               const Divider(height: 1),
               if (_showsCart) ...[
-                if (_history.isNotEmpty) _historyTile(context, _history.first, latest: true),
-                const Divider(height: 1),
                 Expanded(child: _buildCart(context, station)),
                 if (station?.checkoutOpen ?? false) _buildTotalBar(station!),
               ] else
