@@ -3,16 +3,26 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'app_state.dart';
 import 'config.dart';
+import 'pages/bluetooth_page.dart';
 import 'pages/login_page.dart';
 import 'pages/station_page.dart';
+
+/// Whether Supabase is ready. False when not configured, or when it failed
+/// to start (offline): the app then offers only Bluetooth mode.
+bool _supabaseReady = false;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   if (AppConfig.isConfigured) {
-    await Supabase.initialize(
-      url: AppConfig.supabaseUrl,
-      publishableKey: AppConfig.supabaseAnonKey,
-    );
+    try {
+      await Supabase.initialize(
+        url: AppConfig.supabaseUrl,
+        publishableKey: AppConfig.supabaseAnonKey,
+      ).timeout(const Duration(seconds: 10));
+      _supabaseReady = true;
+    } catch (e) {
+      debugPrint('Supabase did not start: $e');
+    }
   }
   runApp(const ScannerApp());
 }
@@ -37,7 +47,14 @@ class ScannerApp extends StatelessWidget {
         // The app is Arabic-only: lay everything out right-to-left.
         builder: (context, child) =>
             Directionality(textDirection: TextDirection.rtl, child: child!),
-        home: AppConfig.isConfigured ? const AuthGate() : const _NotConfigured(),
+        home: _supabaseReady
+            ? const AuthGate()
+            : AppConfig.isConfigured
+                ? const OfflineStartPage(
+                    message: 'تعذر الاتصال بالخادم. تحقق من الإنترنت ثم أعد فتح التطبيق، '
+                        'أو اعمل بدون إنترنت عبر البلوتوث.',
+                  )
+                : const _NotConfigured(),
       ),
     );
   }
@@ -62,16 +79,8 @@ class _NotConfigured extends StatelessWidget {
   const _NotConfigured();
 
   @override
-  Widget build(BuildContext context) => const Scaffold(
-        body: Center(
-          child: Padding(
-            padding: EdgeInsets.all(24),
-            child: Text(
-              'التطبيق غير مهيأ: يجب بناؤه مع SUPABASE_URL و SUPABASE_ANON_KEY '
-              '(--dart-define-from-file=../simple_pos/dart_defines.json).',
-              textAlign: TextAlign.center,
-            ),
-          ),
-        ),
+  Widget build(BuildContext context) => const OfflineStartPage(
+        message: 'التطبيق غير مهيأ للإنترنت: يجب بناؤه مع SUPABASE_URL و SUPABASE_ANON_KEY '
+            '(--dart-define-from-file=../simple_pos/dart_defines.json).',
       );
 }

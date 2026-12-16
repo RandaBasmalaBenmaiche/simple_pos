@@ -23,6 +23,7 @@ import 'package:simple_pos/services/local_database/model/tablestock.dart';
 import 'package:simple_pos/services/pos_api/pos_api_handler.dart';
 import 'package:simple_pos/services/pos_api/pos_api_protocol.dart';
 import 'package:simple_pos/services/pos_api/pos_api_server.dart';
+import 'package:simple_pos/services/pos_api/pos_bluetooth_hub.dart';
 import 'package:simple_pos/services/sync/sync_service.dart';
 import 'package:simple_pos/services/transactions/local_sale_service.dart';
 import 'package:simple_pos/styles/my_colors.dart';
@@ -607,16 +608,19 @@ class _POSPageState extends State<POSPage> {
   }
 }
 
-/// "Phone scanner connected" chip, shown while a scanner app is connected
-/// to this store's POS API.
+/// "Phone scanner connected" chip, green while a scanner app is connected
+/// to this POS: over the internet (this store's POS API) or Bluetooth.
 class _PhoneScannerIndicator extends StatelessWidget {
   const _PhoneScannerIndicator();
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<int>(
-      valueListenable: PosApiServer.instance.connectedScanners,
-      builder: (context, scanners, _) {
+    final bluetooth = PosBluetoothHub.instance;
+    return ListenableBuilder(
+      listenable: Listenable.merge([PosApiServer.instance.connectedScanners, bluetooth.phones]),
+      builder: (context, _) {
+        final scanners =
+            PosApiServer.instance.connectedScanners.value + bluetooth.connectedCount;
         final connected = scanners > 0;
         return Align(
           alignment: Alignment.centerRight,

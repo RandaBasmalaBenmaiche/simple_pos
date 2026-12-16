@@ -3,7 +3,9 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../app_state.dart';
 import '../pos_api_client.dart';
+import '../pos_link.dart';
 import '../protocol.dart';
+import 'bluetooth_page.dart';
 import 'scanner_page.dart';
 
 /// Picks the store and the POS station to scan into. Opens the scanner by
@@ -51,12 +53,15 @@ class _StationPageState extends State<StationPage> {
     _open(stations.single);
   }
 
-  void _open(PosStation station) {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => ScannerPage(client: _client, stationId: station.id),
-      ),
-    );
+  Future<void> _open(PosStation station) async {
+    final link = RealtimePosLink(_client, station.id);
+    try {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => ScannerPage(link: link)),
+      );
+    } finally {
+      link.dispose();
+    }
   }
 
   Future<void> _logout() async {
@@ -91,6 +96,10 @@ class _StationPageState extends State<StationPage> {
             onSelectionChanged: (s) => _setStore(s.single),
           ),
           const SizedBox(height: 16),
+          if (BluetoothPage.isAvailable) ...[
+            const BluetoothModeButton(),
+            const SizedBox(height: 16),
+          ],
           _ConnectionBanner(client: _client),
           const SizedBox(height: 8),
           ValueListenableBuilder<List<PosStation>>(

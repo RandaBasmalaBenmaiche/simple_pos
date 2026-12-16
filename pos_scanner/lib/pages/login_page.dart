@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../config.dart';
+import 'bluetooth_page.dart';
 
 /// Signs in with the shop's Supabase account. When the email is compiled in
 /// (SUPABASE_AUTH_EMAIL) only the password is asked, as in the POS.
@@ -125,6 +126,10 @@ class _LoginPageState extends State<LoginPage> {
                         )
                       : const Text('دخول'),
                 ),
+                if (BluetoothPage.isAvailable) ...[
+                  const SizedBox(height: 32),
+                  const BluetoothModeButton(),
+                ],
               ],
             ),
           ),

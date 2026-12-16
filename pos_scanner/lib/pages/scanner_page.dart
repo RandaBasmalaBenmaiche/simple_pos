@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../feedback.dart';
-import '../pos_api_client.dart';
+import '../pos_link.dart';
 import '../protocol.dart';
 import '../widgets/format.dart';
 import '../widgets/product_form.dart';
@@ -45,16 +45,17 @@ class _HistoryEntry {
 ///   remove one, "المبلغ الكلي" in big). A failed scan shows a red message. Against an older POS that can't send
 ///   its cart, the scan history is shown instead.
 /// - المخزن: every scan shows the product, with "add quantity"; an unknown
-///   code opens the "new product" form.
+///   code opens the "new product" form. Only when [PosLink.supportsStock]:
+///   over Bluetooth there is no المخزن, and an unknown code is just an error.
 ///
 /// Scans are processed one at a time, in order. The same code seen again
 /// within [_repeatWindow] is ignored, so a code held in front of the camera
 /// counts once.
 class ScannerPage extends StatefulWidget {
-  const ScannerPage({super.key, required this.client, required this.stationId});
+  const ScannerPage({super.key, required this.link});
 
-  final PosApiClient client;
-  final String stationId;
+  /// The station to scan into. Owned by the caller, which disposes it.
+  final PosLink link;
 
   @override
   State<ScannerPage> createState() => _ScannerPageState();
@@ -93,22 +94,14 @@ class _ScannerPageState extends State<ScannerPage> {
   /// Lines being removed, so a second tap doesn't send twice.
   final Set<String> _removing = {};
 
-  PosApiClient get _client => widget.client;
+  PosLink get _link => widget.link;
 
-  PosStation? get _station {
-    for (final s in _client.stations.value) {
-      if (s.id == widget.stationId) return s;
-    }
-    return null;
-  }
-
-  bool get _checkoutOpen => _client.connected.value && (_station?.checkoutOpen ?? false);
+  bool get _checkoutOpen => _link.station.value?.checkoutOpen ?? false;
 
   @override
   void initState() {
     super.initState();
-    _client.stations.addListener(_onChannelChanged);
-    _client.connected.addListener(_onChannelChanged);
+    _link.station.addListener(_onChannelChanged);
     _onChannelChanged();
   }
 
@@ -120,8 +113,7 @@ class _ScannerPageState extends State<ScannerPage> {
 
   @override
   void dispose() {
-    _client.stations.removeListener(_onChannelChanged);
-    _client.connected.removeListener(_onChannelChanged);
+    _link.station.removeListener(_onChannelChanged);
     _camera.dispose();
     _manual.dispose();
     _manualFocus.dispose();
@@ -184,7 +176,7 @@ class _ScannerPageState extends State<ScannerPage> {
 
   Future<void> _processSale(_HistoryEntry entry, int quantity) async {
     var result = await _addToCart(entry.code, quantity);
-    if (!result.ok && result.errorCode == PosApiErrors.notFound) {
+    if (!result.ok && result.errorCode == PosApiErrors.notFound && _link.supportsStock) {
       ScanFeedback.error();
       entry.fail('منتج غير موجود', 'أنشئه ثم يضاف إلى السلة');
       _refresh();
@@ -202,7 +194,7 @@ class _ScannerPageState extends State<ScannerPage> {
 
     if (result.ok) {
       ScanFeedback.success();
-      _client.acceptCart(result.cartOf(widget.stationId));
+      _link.acceptResult(result);
       final data = result.data;
       final name = data['name']?.toString() ?? entry.code;
       final price = (data['price'] as num?) ?? 0;
@@ -227,10 +219,10 @@ class _ScannerPageState extends State<ScannerPage> {
   /// Loads the station's cart (when its checkout opens, on reconnect, when
   /// switching to sale mode, after a failed remove).
   Future<void> _requestCart() async {
-    final result = await _client.send(widget.stationId, PosApiRequests.cartGet);
+    final result = await _link.send(PosApiRequests.cartGet);
     if (!mounted) return;
     if (result.ok) {
-      _client.acceptCart(result.cartOf(widget.stationId));
+      _link.acceptResult(result);
       setState(() {
         _cartSupported = true;
         _cartError = null;
@@ -249,15 +241,14 @@ class _ScannerPageState extends State<ScannerPage> {
     if (confirmed != true || !mounted) return;
 
     setState(() => _removing.add(line.lineId));
-    final result = await _client.send(
-      widget.stationId,
+    final result = await _link.send(
       PosApiRequests.cartRemove,
       {'line_id': line.lineId},
     );
     if (!mounted) return;
     setState(() => _removing.remove(line.lineId));
     if (result.ok) {
-      _client.acceptCart(result.cartOf(widget.stationId));
+      _link.acceptResult(result);
       _toast('تم حذف ${line.name} من السلة');
     } else {
       ScanFeedback.error();
@@ -302,15 +293,13 @@ class _ScannerPageState extends State<ScannerPage> {
     );
   }
 
-  Future<PosApiResult> _addToCart(String code, int quantity) => _client.send(
-        widget.stationId,
+  Future<PosApiResult> _addToCart(String code, int quantity) => _link.send(
         PosApiRequests.cartAdd,
         {'code': code, 'quantity': quantity},
       );
 
   Future<void> _processStock(_HistoryEntry entry) async {
-    final result = await _client.send(
-      widget.stationId,
+    final result = await _link.send(
       PosApiRequests.lookup,
       {'code': entry.code},
     );
@@ -343,8 +332,7 @@ class _ScannerPageState extends State<ScannerPage> {
 
     final amount = await _modal(() => showProductSheet(context, product));
     if (amount == null || !mounted) return;
-    final added = await _client.send(
-      widget.stationId,
+    final added = await _link.send(
       PosApiRequests.addStock,
       {'code': product.code, 'quantity': amount},
     );
@@ -368,8 +356,7 @@ class _ScannerPageState extends State<ScannerPage> {
     while (true) {
       final payload = await _modal(() => showProductForm(context, code: code));
       if (payload == null || !mounted) return null;
-      final result = await _client.send(
-        widget.stationId,
+      final result = await _link.send(
         PosApiRequests.createProduct,
         payload,
       );
@@ -408,6 +395,7 @@ class _ScannerPageState extends State<ScannerPage> {
         PosApiErrors.timeout => 'لا يوجد رد',
         PosApiErrors.notConnected => 'غير متصل',
         PosApiErrors.wrongStore => 'متجر مختلف',
+        PosApiErrors.needsInternet => 'يتطلب الإنترنت',
         _ => 'خطأ',
       };
 
@@ -440,16 +428,12 @@ class _ScannerPageState extends State<ScannerPage> {
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<List<PosStation>>(
-      valueListenable: _client.stations,
-      builder: (context, stations, _) {
-        PosStation? station;
-        for (final s in stations) {
-          if (s.id == widget.stationId) station = s;
-        }
+    return ValueListenableBuilder<PosStation?>(
+      valueListenable: _link.station,
+      builder: (context, station, _) {
         return Scaffold(
           appBar: AppBar(
-            title: Text(station?.label ?? 'نقطة البيع'),
+            title: Text(station?.label ?? _link.title),
             actions: [
               ValueListenableBuilder<MobileScannerState>(
                 valueListenable: _camera,
@@ -481,7 +465,11 @@ class _ScannerPageState extends State<ScannerPage> {
           ),
           body: Column(
             children: [
-              _StationStatus(station: station, mode: _mode),
+              _StationStatus(
+                station: station,
+                mode: _mode,
+                waitingMessage: _link.waitingMessage,
+              ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
                 child: _buildControls(),
@@ -495,7 +483,7 @@ class _ScannerPageState extends State<ScannerPage> {
               const Divider(height: 1),
               if (_showsCart) ...[
                 Expanded(child: _buildCart(context, station)),
-                if (station?.checkoutOpen ?? false) _buildTotalBar(station!),
+                if (station?.checkoutOpen ?? false) _buildTotalBar(),
               ] else
                 Expanded(child: _buildHistory(context)),
             ],
@@ -512,18 +500,20 @@ class _ScannerPageState extends State<ScannerPage> {
       spacing: 12,
       runSpacing: 8,
       children: [
-        SegmentedButton<ScanMode>(
-          // Text only: with icons, "المخزن" wrapped onto two lines on phones.
-          segments: const [
-            ButtonSegment(value: ScanMode.sale, label: Text('البيع', maxLines: 1)),
-            ButtonSegment(value: ScanMode.stock, label: Text('المخزن', maxLines: 1)),
-          ],
-          selected: {_mode},
-          onSelectionChanged: (s) {
-            setState(() => _mode = s.single);
-            if (_mode == ScanMode.sale && _checkoutOpen) unawaited(_requestCart());
-          },
-        ),
+        // Without stock operations (Bluetooth), the scanner only sells.
+        if (_link.supportsStock)
+          SegmentedButton<ScanMode>(
+            // Text only: with icons, "المخزن" wrapped onto two lines on phones.
+            segments: const [
+              ButtonSegment(value: ScanMode.sale, label: Text('البيع', maxLines: 1)),
+              ButtonSegment(value: ScanMode.stock, label: Text('المخزن', maxLines: 1)),
+            ],
+            selected: {_mode},
+            onSelectionChanged: (s) {
+              setState(() => _mode = s.single);
+              if (_mode == ScanMode.sale && _checkoutOpen) unawaited(_requestCart());
+            },
+          ),
         if (_mode == ScanMode.sale)
           Row(
             mainAxisSize: MainAxisSize.min,
@@ -695,10 +685,9 @@ class _ScannerPageState extends State<ScannerPage> {
       // The status banner above says why.
       return const SizedBox.shrink();
     }
-    return ValueListenableBuilder<Map<String, CartSnapshot>>(
-      valueListenable: _client.carts,
-      builder: (context, carts, _) {
-        final cart = carts[widget.stationId];
+    return ValueListenableBuilder<CartSnapshot?>(
+      valueListenable: _link.cart,
+      builder: (context, cart, _) {
         if (cart == null) {
           final error = _cartError;
           if (error == null) return const Center(child: CircularProgressIndicator());
@@ -808,11 +797,11 @@ class _ScannerPageState extends State<ScannerPage> {
   }
 
   /// "المبلغ الكلي" in big white on deep orange, the color the POS uses.
-  Widget _buildTotalBar(PosStation station) {
-    return ValueListenableBuilder<Map<String, CartSnapshot>>(
-      valueListenable: _client.carts,
-      builder: (context, carts, _) {
-        final total = carts[station.id]?.total ?? 0;
+  Widget _buildTotalBar() {
+    return ValueListenableBuilder<CartSnapshot?>(
+      valueListenable: _link.cart,
+      builder: (context, cart, _) {
+        final total = cart?.total ?? 0;
         return Container(
           width: double.infinity,
           color: const Color(0xFFE65100),
@@ -859,17 +848,22 @@ class _ScannerPageState extends State<ScannerPage> {
 }
 
 class _StationStatus extends StatelessWidget {
-  const _StationStatus({required this.station, required this.mode});
+  const _StationStatus({
+    required this.station,
+    required this.mode,
+    required this.waitingMessage,
+  });
 
   final PosStation? station;
   final ScanMode mode;
+  final String waitingMessage;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final station = this.station;
     final (text, warn) = station == null
-        ? ('نقطة البيع غير متصلة: افتحها في الوضع المتصل', true)
+        ? (waitingMessage, true)
         : mode == ScanMode.sale && !station.checkoutOpen
             ? ('صفحة البيع مغلقة على نقطة البيع: افتحها لإضافة المنتجات إلى السلة', true)
             : ('متصل بـ ${station.label}', false);

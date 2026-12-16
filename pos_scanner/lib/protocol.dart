@@ -31,6 +31,9 @@ abstract final class PosApiErrors {
   static const insufficientStock = 'insufficient_stock';
   static const checkoutClosed = 'checkout_closed';
   static const checkoutBusy = 'checkout_busy';
+
+  /// Refused over Bluetooth: only the sale requests work offline.
+  static const needsInternet = 'needs_internet';
   static const wrongStore = 'wrong_store';
   static const unknownType = 'unknown_type';
   static const internal = 'internal';

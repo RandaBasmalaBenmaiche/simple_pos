@@ -8,13 +8,16 @@ import '../supabase/supabase_project_config.dart';
 import '../utils/log.dart';
 import 'pos_api_handler.dart';
 import 'pos_api_protocol.dart';
+import 'pos_bluetooth_hub.dart';
 
 /// Lets other apps (the phone scanner) use this POS: listens on the store's
 /// private Realtime channel, runs the requests addressed to this station
 /// through [PosApiHandler] and broadcasts the answers. See POS_API.md.
 ///
-/// Runs only while online and signed in (same lifecycle as
-/// WebRealtimeService), and follows the active store.
+/// The channel runs only while online and signed in (same lifecycle as
+/// WebRealtimeService), and follows the active store. The request handler
+/// outlives it: phones linked over Bluetooth (PosBluetoothHub) use the same
+/// handler, online or not.
 class PosApiServer {
   PosApiServer._();
 
@@ -22,6 +25,7 @@ class PosApiServer {
 
   RealtimeChannel? _channel;
   PosApiHandler? _handler;
+  Future<PosApiHandler>? _handlerFuture;
   bool _online = true;
   int _storeId = 1;
   PosCheckout? _checkout;
@@ -61,6 +65,8 @@ class PosApiServer {
   Future<void> setStore(int storeId) async {
     if (storeId == _storeId) return;
     _storeId = storeId;
+    _handler?.storeId = storeId;
+    _broadcastStation();
     if (_channel != null) {
       await dispose();
       await initialize();
@@ -73,6 +79,7 @@ class PosApiServer {
     _checkout = checkout;
     _handler?.checkout = checkout;
     unawaited(_track());
+    _broadcastStation();
   }
 
   /// Called by the checkout page when it closes: clears [checkout] unless
@@ -81,24 +88,11 @@ class PosApiServer {
     if (_checkout == checkout) setCheckout(null);
   }
 
-  /// Pushes the checkout's cart ([snapshot], see CheckoutCart.snapshot) to
-  /// the scanners, so a phone shows the cart as it is on the POS. Does
-  /// nothing while the channel isn't running; never throws.
-  Future<void> publishCart(Map<String, dynamic> snapshot) async {
-    final channel = _channel;
-    final handler = _handler;
-    if (channel == null || handler == null || !running.value) return;
-    try {
-      await channel.sendBroadcastMessage(
-        event: PosApiEvents.cart,
-        payload: wrapEnvelope({...snapshot, 'station_id': handler.stationId}),
-      );
-    } catch (e) {
-      logDebug('POS API cart push failed: $e');
-    }
-  }
+  /// This station's request handler, created once (from the device id) and
+  /// shared by the Realtime channel and the Bluetooth phones.
+  Future<PosApiHandler> handler() => _handlerFuture ??= _createHandler();
 
-  Future<void> _start() async {
+  Future<PosApiHandler> _createHandler() async {
     final deviceId = await DBfactory.getDeviceId();
     final handler = PosApiHandler(
       stationId: deviceId,
@@ -106,6 +100,37 @@ class PosApiServer {
       storeId: _storeId,
     )..checkout = _checkout;
     _handler = handler;
+    return handler;
+  }
+
+  /// Pushes the checkout's cart ([snapshot], see CheckoutCart.snapshot) to
+  /// the scanners — over the channel when it runs, and to the phones linked
+  /// over Bluetooth — so a phone shows the cart as it is on the POS. Never
+  /// throws.
+  Future<void> publishCart(Map<String, dynamic> snapshot) async {
+    final handler = _handler;
+    if (handler == null) return; // no scanner has ever been served
+    final cart = {...snapshot, 'station_id': handler.stationId};
+    PosBluetoothHub.instance.broadcastCart(cart);
+    final channel = _channel;
+    if (channel == null || !running.value) return;
+    try {
+      await channel.sendBroadcastMessage(
+        event: PosApiEvents.cart,
+        payload: wrapEnvelope(cart),
+      );
+    } catch (e) {
+      logDebug('POS API cart push failed: $e');
+    }
+  }
+
+  void _broadcastStation() {
+    final handler = _handler;
+    if (handler != null) PosBluetoothHub.instance.broadcastStation(handler.stationInfo);
+  }
+
+  Future<void> _start() async {
+    final handler = await this.handler();
 
     final channel = Supabase.instance.client.channel(
       posApiTopic(_storeId),
@@ -168,7 +193,7 @@ class PosApiServer {
   Future<void> dispose() async {
     final channel = _channel;
     _channel = null;
-    _handler = null;
+    // The handler stays: Bluetooth phones keep using it offline.
     running.value = false;
     connectedScanners.value = 0;
     if (channel != null) {

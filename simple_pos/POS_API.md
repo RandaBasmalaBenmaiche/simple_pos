@@ -113,6 +113,7 @@ Every client on the store's channel receives it; keep the carts of the station y
 | `checkout_busy` | `cart_add` / `cart_remove` while the station records a sale; retry |
 | `wrong_store` | `store_id` doesn't match the station's store |
 | `unknown_type` | unsupported `type` |
+| `needs_internet` | a request other than `ping` / `cart_*` sent over Bluetooth |
 | `internal` | unexpected failure on the POS |
 
 If no response arrives within ~10 s, assume the station closed or went offline and pick a station again.
@@ -145,3 +146,38 @@ await channel.sendBroadcastMessage(event: 'request', payload: {
   },
 });
 ```
+
+## Bluetooth transport (no internet)
+
+When the shop has no internet, the Android scanner app talks to the POS over Bluetooth Low Energy instead of Realtime. Chrome's Web Bluetooth can only be a *central*, so the **phone is the peripheral** and the **POS connects to it**. The cashier opens "ماسح الهاتف" → "ربط هاتف بالبلوتوث" and picks the phone (`SCAN-xx`) in Chrome's list. That gesture is the pairing, so there is no login. After a POS page reload the cashier must link the phone again: Chrome doesn't give the page its devices back. While the page stays open, the POS reconnects a phone that dropped by itself.
+
+Code: `lib/services/pos_api/ble_framing.dart`, `pos_bluetooth_session.dart` and `pos_bluetooth_hub.dart` on the POS; `pos_scanner/lib/ble_framing.dart` (a copy, keep in step) and `pos_scanner/lib/bluetooth/` on the phone.
+
+### GATT
+
+One service on the phone, `5c1a7e10-3b2d-4f6a-9c8e-2d7f1b0a4e31`, advertised with the phone's name:
+
+| characteristic | UUID | direction |
+|---|---|---|
+| `to_pos` | `5c1a7e11-3b2d-4f6a-9c8e-2d7f1b0a4e31` | notify: phone → POS (the POS subscribes) |
+| `to_phone` | `5c1a7e12-3b2d-4f6a-9c8e-2d7f1b0a4e31` | write with response: POS → phone |
+
+### Framing
+
+Each message is the UTF-8 JSON `{"event": …, "payload": {…}}`, split into chunks of at most `max_chunk` bytes. Each chunk starts with a 2-byte header, `[seq, flags]`:
+- `seq` is the message number, 0–255, wrapping;
+- `flags` is 1 for the first chunk and 2 for the last (3 when the message fits in one chunk).
+
+The receiver rebuilds whole messages and drops a message missing a chunk; a request lost that way is recovered by the phone's retry. A message is capped at 64 KiB. `max_chunk` is between 20 and 500: the phone's notify length after the MTU exchange, sent to the POS in `hello`. The POS writes 20-byte chunks until the hello arrives.
+
+### Events
+
+| event | direction | payload |
+|---|---|---|
+| `hello` | phone → POS | `{name, max_chunk}`, when the POS subscribes and when the MTU changes |
+| `station` | POS → phone | `{station_id, label, store_id, checkout_open}`: the answer to `hello`, and sent again whenever the checkout opens or closes or the store changes |
+| `request` | phone → POS | the request envelope `{id, type, payload}`, without `to` / `store_id` |
+| `response` | POS → phone | the response envelope, as over Realtime |
+| `cart` | POS → phone | the cart object with `station_id`, as in [Cart push](#cart-push); only the newest pending one is sent |
+
+Only `ping`, `cart_add`, `cart_get` and `cart_remove` are served over Bluetooth. Every other type answers `needs_internet`: stock changes need the internet. The phone waits 7 s for a response, then sends the request again once with the same id.
