@@ -36,6 +36,9 @@ class PosBluetoothSession {
     PosApiRequests.customerSearch,
     PosApiRequests.customerAddDebt,
     PosApiRequests.customerPay,
+    PosApiRequests.customerCreate,
+    PosApiRequests.customerDebtors,
+    PosApiRequests.customerHistory,
   };
 
   /// The phone's name, from its hello (null until then).

@@ -98,9 +98,13 @@ void main() {
         PosApiRequests.customerSearch,
         PosApiRequests.customerAddDebt,
         PosApiRequests.customerPay,
+        PosApiRequests.customerCreate,
+        PosApiRequests.customerDebtors,
+        PosApiRequests.customerHistory,
       ]),
     );
     expect(PosBluetoothSession.allowedRequests, isNot(contains(PosApiRequests.addStock)));
+    expect(PosBluetoothSession.allowedRequests, isNot(contains(PosApiRequests.insights)));
   });
 
   /// Feeds [chunks] to the session and waits until its answers are written.

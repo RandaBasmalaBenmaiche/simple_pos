@@ -25,7 +25,8 @@ abstract class PosLink {
   /// Takes the cart carried by an answer (cart_add / cart_get / cart_remove).
   void acceptResult(PosApiResult result);
 
-  /// Whether stock operations (المخزن, creating a product) are possible.
+  /// Whether the operations that need the internet are possible: المخزن,
+  /// creating a product, the shop's insights.
   bool get supportsStock;
 
   /// Title of the scanner page while the station isn't known.

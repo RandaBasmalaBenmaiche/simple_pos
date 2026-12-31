@@ -27,6 +27,12 @@ abstract final class PosApiRequests {
   static const customerSearch = 'customer_search';
   static const customerAddDebt = 'customer_add_debt';
   static const customerPay = 'customer_pay';
+  static const customerCreate = 'customer_create';
+  static const customerDebtors = 'customer_debtors';
+  static const customerHistory = 'customer_history';
+
+  /// The shop's figures; needs the Private Space PIN.
+  static const insights = 'insights';
   static const createProduct = 'create_product';
   static const addStock = 'add_stock';
 }
@@ -45,6 +51,10 @@ abstract final class PosApiErrors {
 
   /// A request refused over Bluetooth: only the sale requests work offline.
   static const needsInternet = 'needs_internet';
+  static const wrongPin = 'wrong_pin';
+
+  /// Too many wrong PINs: refused for a while, even with the right one.
+  static const pinLocked = 'pin_locked';
   static const wrongStore = 'wrong_store';
   static const unknownType = 'unknown_type';
   static const internal = 'internal';

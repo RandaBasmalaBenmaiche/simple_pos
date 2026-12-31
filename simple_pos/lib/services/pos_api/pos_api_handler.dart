@@ -1,7 +1,14 @@
 import 'dart:collection';
 
+import 'package:flutter/material.dart' show DateTimeRange;
+
+import '../auth/private_space_pin.dart';
+import '../customers/customer_code.dart';
+import '../customers/customer_list.dart';
+import '../customers/customer_statement.dart';
 import '../local_database/model/tablecustomers.dart';
 import '../local_database/model/tablestock.dart';
+import '../reports/shop_insights.dart';
 import '../transactions/customer_account_service.dart';
 import '../utils/log.dart';
 import 'pos_api_protocol.dart';
@@ -44,7 +51,9 @@ class PosApiHandler {
     required this.label,
     required this.storeId,
     DStockTable? stockTable,
-  }) : _stock = stockTable ?? DStockTable();
+    DateTime Function() clock = DateTime.now,
+  })  : _stock = stockTable ?? DStockTable(),
+        _clock = clock;
 
   final String stationId;
   String label;
@@ -54,6 +63,7 @@ class PosApiHandler {
   PosCheckout? checkout;
 
   final DStockTable _stock;
+  final DateTime Function() _clock;
   final DCustomersTable _customers = DCustomersTable();
   final CustomerAccountService _accounts = CustomerAccountService();
 
@@ -140,6 +150,14 @@ class PosApiHandler {
         return _customerAccount(payload, requestId, payment: false);
       case PosApiRequests.customerPay:
         return _customerAccount(payload, requestId, payment: true);
+      case PosApiRequests.customerCreate:
+        return _customerCreate(payload, requestId);
+      case PosApiRequests.customerDebtors:
+        return _customerDebtors(payload);
+      case PosApiRequests.customerHistory:
+        return _customerHistory(payload);
+      case PosApiRequests.insights:
+        return _insights(payload);
       case PosApiRequests.createProduct:
         return _createProduct(payload);
       case PosApiRequests.addStock:
@@ -290,7 +308,147 @@ class PosApiHandler {
         'name': customer['name']?.toString() ?? '',
         'phone': customer['phone']?.toString() ?? '',
         'debt': (customer['debt'] as num?)?.toDouble() ?? 0,
+        'code': customerCode(customer['sync_id'] as String?),
       };
+
+  /// Creates a client. Like [_customerAccount], the request id becomes the
+  /// sync id, so a retry can't create the client twice.
+  Future<Map<String, dynamic>> _customerCreate(
+    Map<String, dynamic> payload,
+    String requestId,
+  ) async {
+    final name = payload['name']?.toString().trim() ?? '';
+    if (name.isEmpty) {
+      throw const PosApiException(PosApiErrors.invalid, 'اسم الزبون مطلوب');
+    }
+    final phone = payload['phone']?.toString().trim() ?? '';
+    final debt = _number(payload['debt'], field: 'الدين', fallback: 0);
+    if (debt < 0) {
+      throw const PosApiException(PosApiErrors.invalid, 'الدين لا يمكن أن يكون سالباً');
+    }
+    final syncId = _uuidPattern.hasMatch(requestId) ? requestId.toLowerCase() : null;
+
+    if (payload['allow_duplicate'] != true) {
+      for (final customer in await _customers.getCustomers(storeId)) {
+        final same = customer['name'].toString().trim().toLowerCase() == name.toLowerCase();
+        // Itself, when this is a retry.
+        if (same && (syncId == null || customer['sync_id'] != syncId)) {
+          throw const PosApiException(PosApiErrors.alreadyExists, 'يوجد زبون بهذا الاسم');
+        }
+      }
+    }
+
+    final id = await _customers.insertCustomer(
+      storeId: storeId,
+      name: name,
+      phone: phone,
+      debt: debt,
+      syncId: syncId,
+    );
+    final customer = id == null ? null : await _customers.getCustomerById(id);
+    if (customer == null) {
+      throw const PosApiException(PosApiErrors.internal, 'تعذر إنشاء الزبون');
+    }
+    return {'customer': publicCustomer(customer)};
+  }
+
+  /// Lists are sent in pages, to stay far below the Bluetooth message limit.
+  static const int _debtorsPage = 50;
+  static const int _historyPage = 30;
+
+  /// Clients who owe money, highest debt first, and what all of them owe.
+  Future<Map<String, dynamic>> _customerDebtors(Map<String, dynamic> payload) async {
+    final offset = _offset(payload);
+    final debtors = arrangeCustomers(
+      await _customers.getCustomers(storeId),
+      onlyWithDebt: true,
+      sort: CustomerSort.highestDebt,
+    );
+    return {
+      'total_debt': debtors.fold<double>(0, (sum, c) => sum + customerDebt(c)),
+      'count': debtors.length,
+      'customers': [
+        for (final c in debtors.skip(offset).take(_debtorsPage)) publicCustomer(c),
+      ],
+    };
+  }
+
+  /// A client's purchases, payments and typed debts, newest first, each with
+  /// the debt right after it.
+  Future<Map<String, dynamic>> _customerHistory(Map<String, dynamic> payload) async {
+    final offset = _offset(payload);
+    final statement = await CustomerStatement.load(await _customer(payload));
+    return {
+      'count': statement.entries.length,
+      'opening_balance': statement.openingBalance,
+      'entries': [
+        for (final entry in statement.entries.reversed.skip(offset).take(_historyPage))
+          {
+            'type': switch (entry.type) {
+              StatementEntryType.purchase => 'purchase',
+              StatementEntryType.payment => 'payment',
+              StatementEntryType.addedDebt => 'added_debt',
+            },
+            'date': entry.date?.toUtc().toIso8601String(),
+            'amount': entry.amount,
+            'paid': entry.paid,
+            'balance': entry.balance,
+            'voided': entry.voided,
+          },
+      ],
+    };
+  }
+
+  static int _offset(Map<String, dynamic> payload) {
+    final offset = _number(payload['offset'], field: 'الموضع', fallback: 0);
+    if (offset < 0) {
+      throw const PosApiException(PosApiErrors.invalid, 'الموضع غير صالح');
+    }
+    return offset.toInt();
+  }
+
+  static const int _maxWrongPins = 5;
+  static const Duration _pinLock = Duration(minutes: 1);
+  int _wrongPins = 0;
+  DateTime? _pinLockedUntil;
+
+  /// The PIN is checked here, so the phone app doesn't contain it.
+  void _checkPin(Object? pin) {
+    final lockedUntil = _pinLockedUntil;
+    if (lockedUntil != null && _clock().isBefore(lockedUntil)) {
+      throw const PosApiException(
+        PosApiErrors.pinLocked,
+        'محاولات خاطئة كثيرة: انتظر دقيقة ثم أعد المحاولة',
+      );
+    }
+    _pinLockedUntil = null;
+    if (pin?.toString() == privateSpacePin) {
+      _wrongPins = 0;
+      return;
+    }
+    if (++_wrongPins >= _maxWrongPins) {
+      _wrongPins = 0;
+      _pinLockedUntil = _clock().add(_pinLock);
+    }
+    throw const PosApiException(PosApiErrors.wrongPin, 'كلمة المرور غير صحيحة');
+  }
+
+  /// A period longer than this is a mistake.
+  static const int _maxInsightDays = 3700;
+
+  Future<Map<String, dynamic>> _insights(Map<String, dynamic> payload) async {
+    _checkPin(payload['pin']);
+    final from = DateTime.tryParse(payload['from']?.toString() ?? '');
+    final to = DateTime.tryParse(payload['to']?.toString() ?? '');
+    if (from == null ||
+        to == null ||
+        to.isBefore(from) ||
+        to.difference(from).inDays > _maxInsightDays) {
+      throw const PosApiException(PosApiErrors.invalid, 'الفترة غير صالحة');
+    }
+    final insights = await ShopInsights.load(storeId, DateTimeRange(start: from, end: to));
+    return insights.toJson();
+  }
 
   Future<Map<String, dynamic>> _createProduct(Map<String, dynamic> payload) async {
     final name = payload['name']?.toString().trim() ?? '';

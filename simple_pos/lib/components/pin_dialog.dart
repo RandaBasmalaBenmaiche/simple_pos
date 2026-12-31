@@ -1,8 +1,6 @@
 import 'package:flutter/material.dart';
 
-/// The Private Space PIN. Also guards owner-only actions such as cancelling
-/// an invoice.
-const String _privateSpacePin = '18071970';
+import 'package:simple_pos/services/auth/private_space_pin.dart';
 
 /// Asks for the Private Space PIN. Returns true only if the correct PIN was
 /// entered; false if it was cancelled.
@@ -41,7 +39,7 @@ class _PinDialogState extends State<_PinDialog> {
   }
 
   void _submit() {
-    if (_pinController.text == _privateSpacePin) {
+    if (_pinController.text == privateSpacePin) {
       Navigator.of(context).pop(true);
     } else {
       ScaffoldMessenger.of(context).showSnackBar(

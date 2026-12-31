@@ -25,6 +25,10 @@ abstract final class PosApiRequests {
   static const customerSearch = 'customer_search';
   static const customerAddDebt = 'customer_add_debt';
   static const customerPay = 'customer_pay';
+  static const customerCreate = 'customer_create';
+  static const customerDebtors = 'customer_debtors';
+  static const customerHistory = 'customer_history';
+  static const insights = 'insights';
   static const createProduct = 'create_product';
   static const addStock = 'add_stock';
 }
@@ -40,6 +44,10 @@ abstract final class PosApiErrors {
 
   /// Refused over Bluetooth: only sale and client requests work offline.
   static const needsInternet = 'needs_internet';
+  static const wrongPin = 'wrong_pin';
+
+  /// Too many wrong PINs: refused for a minute.
+  static const pinLocked = 'pin_locked';
   static const wrongStore = 'wrong_store';
   static const unknownType = 'unknown_type';
   static const internal = 'internal';
@@ -125,6 +133,7 @@ class ApiCustomer {
     required this.name,
     required this.phone,
     required this.debt,
+    required this.code,
   });
 
   final String id;
@@ -133,13 +142,57 @@ class ApiCustomer {
   final String phone;
   final double debt;
 
+  /// Barcode of the client's card; empty from an older POS.
+  final String code;
+
   factory ApiCustomer.fromJson(Map<String, dynamic> json) => ApiCustomer(
         id: json['id']?.toString() ?? '',
         number: ApiProduct._d(json['number']).round(),
         name: json['name']?.toString() ?? '',
         phone: json['phone']?.toString() ?? '',
         debt: ApiProduct._d(json['debt']),
+        code: json['code']?.toString() ?? '',
       );
+}
+
+/// One line of a client's history (`customer_history`).
+class HistoryLine {
+  const HistoryLine({
+    required this.type,
+    required this.date,
+    required this.amount,
+    required this.paid,
+    required this.balance,
+    required this.voided,
+  });
+
+  /// `purchase`, `payment` or `added_debt`.
+  final String type;
+
+  /// Local time; null when unknown.
+  final DateTime? date;
+  final double amount;
+
+  /// Purchases: paid at the sale; null when it wasn't recorded.
+  final double? paid;
+
+  /// The client's debt right after this line.
+  final double balance;
+  final bool voided;
+
+  static List<HistoryLine> listOf(Object? json) => [
+        if (json is List)
+          for (final line in json)
+            if (line is Map)
+              HistoryLine(
+                type: line['type']?.toString() ?? '',
+                date: DateTime.tryParse(line['date']?.toString() ?? '')?.toLocal(),
+                amount: ApiProduct._d(line['amount']),
+                paid: line['paid'] == null ? null : ApiProduct._d(line['paid']),
+                balance: ApiProduct._d(line['balance']),
+                voided: line['voided'] == true,
+              ),
+      ];
 }
 
 final RegExp _customerCodePattern = RegExp(r'^29\d{11}$');

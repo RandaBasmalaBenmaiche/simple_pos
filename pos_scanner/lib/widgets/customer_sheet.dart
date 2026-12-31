@@ -5,8 +5,11 @@ import 'package:flutter/services.dart';
 import 'package:uuid/uuid.dart';
 
 import '../feedback.dart';
+import '../pages/debts_page.dart' show CustomerTile;
 import '../pos_link.dart';
 import '../protocol.dart';
+import 'customer_form.dart';
+import 'customer_history.dart';
 import 'format.dart';
 
 /// A client's debt and what can be done with it:
@@ -154,6 +157,26 @@ class _CustomerSheetState extends State<CustomerSheet> {
             const SizedBox(height: 12),
             _amountRow(done == null ? 'الدين الحالي' : 'الدين الآن', _customer.debt,
                 _customer.debt > 0 ? Colors.red.shade700 : Colors.green.shade700),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: _smallButton('السجل', Icons.history, () {
+                    Navigator.of(context).push(MaterialPageRoute<void>(
+                      builder: (_) =>
+                          CustomerHistoryPage(link: widget.link, customer: _customer),
+                    ));
+                  }),
+                ),
+                if (isCustomerCode(_customer.code)) ...[
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: _smallButton('الباركود', Icons.qr_code_2,
+                        () => showCustomerBarcode(context, _customer)),
+                  ),
+                ],
+              ],
+            ),
             if (_error != null) ...[
               const SizedBox(height: 12),
               Text(
@@ -258,6 +281,16 @@ class _CustomerSheetState extends State<CustomerSheet> {
             ),
           ),
         ],
+      );
+
+  Widget _smallButton(String label, IconData icon, VoidCallback onPressed) => OutlinedButton.icon(
+        style: OutlinedButton.styleFrom(
+          minimumSize: const Size(0, 50),
+          textStyle: const TextStyle(fontSize: 18),
+        ),
+        onPressed: _busy ? null : onPressed,
+        icon: Icon(icon),
+        label: Text(label),
       );
 
   Widget _button(String label, IconData icon, Color color, VoidCallback onPressed) =>
@@ -409,12 +442,20 @@ class _CustomerSearchState extends State<_CustomerSearch> {
     if (!mounted || search != _latest) return; // a newer search is running
     setState(() {
       _customers = result.ok ? result.customers : null;
-      _error = result.ok
-          ? null
-          : result.errorCode == PosApiErrors.unknownType
-              ? 'حدّث نقطة البيع: أعد تحميل صفحتها'
-              : result.message;
+      _error = result.ok ? null : posErrorText(result);
     });
+  }
+
+  /// Creates a client, starting from what was typed in the search.
+  Future<void> _create() async {
+    final isPhone = RegExp(r'^[0-9+ ]+$').hasMatch(_query);
+    final customer = await showCustomerForm(
+      context,
+      widget.link,
+      name: isPhone ? '' : _query,
+      phone: isPhone ? _query : '',
+    );
+    if (customer != null && mounted) Navigator.of(context).pop(customer);
   }
 
   @override
@@ -438,6 +479,18 @@ class _CustomerSearchState extends State<_CustomerSearch> {
                 ),
               ),
             ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(double.infinity, 50),
+                  textStyle: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                ),
+                onPressed: _create,
+                icon: const Icon(Icons.person_add),
+                label: const Text('زبون جديد'),
+              ),
+            ),
             Expanded(
               child: _error != null
                   ? Center(child: Text(_error!, textAlign: TextAlign.center))
@@ -447,7 +500,10 @@ class _CustomerSearchState extends State<_CustomerSearch> {
                           ? const Center(child: Text('لا يوجد زبون بهذا الاسم'))
                           : ListView.builder(
                               itemCount: customers.length,
-                              itemBuilder: (context, index) => _tile(customers[index]),
+                              itemBuilder: (context, index) => CustomerTile(
+                                customer: customers[index],
+                                onTap: () => Navigator.of(context).pop(customers[index]),
+                              ),
                             ),
             ),
           ],
@@ -455,22 +511,4 @@ class _CustomerSearchState extends State<_CustomerSearch> {
       ),
     );
   }
-
-  Widget _tile(ApiCustomer customer) => ListTile(
-        title: Text(
-          customer.name,
-          style: const TextStyle(fontSize: 19, fontWeight: FontWeight.bold),
-        ),
-        subtitle: Text('#${customer.number.toString().padLeft(3, '0')}'
-            '${customer.phone.isEmpty ? '' : '  •  ${customer.phone}'}'),
-        trailing: Text(
-          formatPrice(customer.debt),
-          style: TextStyle(
-            fontSize: 17,
-            fontWeight: FontWeight.bold,
-            color: customer.debt > 0 ? Colors.red.shade700 : null,
-          ),
-        ),
-        onTap: () => Navigator.of(context).pop(customer),
-      );
 }

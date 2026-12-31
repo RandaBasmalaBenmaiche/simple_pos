@@ -7,8 +7,17 @@ DateTimeRange todayRange() {
   return DateTimeRange(start: today, end: today);
 }
 
+/// The last [days] local days, today included.
+DateTimeRange lastDaysRange(int days) {
+  final today = DateUtils.dateOnly(DateTime.now());
+  return DateTimeRange(
+    start: DateTime(today.year, today.month, today.day - days + 1),
+    end: today,
+  );
+}
+
 /// Picks a period of whole local days: presets (today, yesterday, last 7
-/// days, this month), a single day, or a custom range. The arrows move the
+/// or 30 days, this month), a single day, or a custom range. The arrows move the
 /// period by its own length (a day, a week...).
 class PeriodSelector extends StatelessWidget {
   const PeriodSelector({
@@ -42,6 +51,7 @@ class PeriodSelector extends StatelessWidget {
         start: DateTime(today.year, today.month, today.day - 6),
         end: today,
       ),
+      'آخر 30 يوماً': lastDaysRange(30),
       'هذا الشهر': DateTimeRange(start: DateTime(today.year, today.month, 1), end: today),
     };
   }

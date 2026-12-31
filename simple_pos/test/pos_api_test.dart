@@ -5,6 +5,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart' hide Finder;
 
+import 'package:simple_pos/services/auth/private_space_pin.dart';
 import 'package:simple_pos/services/local_database/dbFactory.dart';
 import 'package:simple_pos/services/customers/customer_code.dart';
 import 'package:simple_pos/services/local_database/model/tablecustomers.dart';
@@ -12,6 +13,7 @@ import 'package:simple_pos/services/local_database/model/tabledebt.dart';
 import 'package:simple_pos/services/local_database/model/tablestock.dart';
 import 'package:simple_pos/services/pos_api/pos_api_handler.dart';
 import 'package:simple_pos/services/pos_api/pos_api_protocol.dart';
+import 'package:simple_pos/services/transactions/local_sale_service.dart';
 
 /// A checkout page stand-in: records calls, answers from the callbacks.
 class FakeCheckout implements PosCheckout {
@@ -58,7 +60,7 @@ void main() {
   });
 
   setUp(() async {
-    for (final box in ['stock', 'notifications', 'sync_outbox', 'customers', 'debt_payments']) {
+    for (final box in ['stock', 'notifications', 'sync_outbox', 'customers', 'debt_payments', 'invoices', 'invoice_items']) {
       await (await db.openBox(box)).clear();
     }
     handler = PosApiHandler(stationId: 'station-a', label: 'Caisse', storeId: 1);
@@ -114,12 +116,118 @@ void main() {
           'name': 'Ali',
           'phone': '0550Ali',
           'debt': 150.0,
+          'code': codeOf(ali),
         },
       });
       expect((await send(PosApiRequests.customerLookup, {'code': codeOf(other)}))['data'],
           {'found': false});
       expect((await send(PosApiRequests.customerLookup, {'code': '123'}))['data'],
           {'found': false});
+    });
+
+    test('customer_create: once per request id, and not twice the same name', () async {
+      const id = '3f2504e0-4f89-41d3-9a0c-0305e82c3301';
+      final payload = {'name': ' Omar ', 'phone': '0661', 'debt': '250'};
+      final created = await send(PosApiRequests.customerCreate, payload, id);
+      expect(created['data']['customer'],
+          containsPair('name', 'Omar'), reason: '$created');
+      expect(created['data']['customer']['id'], id);
+      expect(created['data']['customer']['debt'], 250);
+      expect(created['data']['customer']['code'], customerCode(id));
+
+      // The POS page was reloaded, then the phone retried.
+      handler = PosApiHandler(stationId: 'station-a', label: 'Caisse', storeId: 1);
+      final again = await send(PosApiRequests.customerCreate, payload, id);
+      expect(again['data']['customer']['id'], id);
+      expect(await table.getCustomers(1), hasLength(1));
+
+      final same = await send(PosApiRequests.customerCreate, {'name': 'omar'});
+      expect(same['error_code'], PosApiErrors.alreadyExists);
+      final forced = await send(
+          PosApiRequests.customerCreate, {'name': 'omar', 'allow_duplicate': true});
+      expect(forced['ok'], isTrue);
+      expect(await table.getCustomers(1), hasLength(2));
+
+      for (final bad in [{'name': ' '}, {'name': 'x', 'debt': -1}, {'name': 'x', 'debt': 'abc'}]) {
+        expect((await send(PosApiRequests.customerCreate, bad))['error_code'],
+            PosApiErrors.invalid);
+      }
+      expect(await table.getCustomers(1), hasLength(2));
+    });
+
+    test('customer_debtors: highest debt first, in pages, with the total', () async {
+      for (var i = 1; i <= 52; i++) {
+        await addClient('C$i', debt: i.toDouble());
+      }
+      await addClient('Clear');
+      await addClient('Other', debt: 999, storeId: 2);
+
+      final first = (await send(PosApiRequests.customerDebtors))['data'];
+      expect(first['count'], 52);
+      expect(first['total_debt'], 52 * 53 / 2);
+      expect(first['customers'], hasLength(50));
+      expect(first['customers'][0]['name'], 'C52');
+      final rest = (await send(PosApiRequests.customerDebtors, {'offset': 50}))['data'];
+      expect([for (final c in rest['customers']) c['name']], ['C2', 'C1']);
+      expect((await send(PosApiRequests.customerDebtors, {'offset': -1}))['error_code'],
+          PosApiErrors.invalid);
+    });
+
+    test('customer_history: newest first, with the debt after each line', () async {
+      final ali = await addClient('Ali', debt: 100);
+      final who = {'customer_id': ali['sync_id']};
+      await addProduct('111');
+      await LocalSaleService().sellCart(
+        storeId: 1,
+        items: [{...(await stock.getProductByCode('111', 1))!, 'productQuantity': 2}],
+        customer: ali,
+        paidAmount: 40,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await send(PosApiRequests.customerPay, {...who, 'amount': 150});
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await send(PosApiRequests.customerAddDebt, {...who, 'amount': 30});
+
+      final data = (await send(PosApiRequests.customerHistory, who))['data'];
+      expect(data['opening_balance'], 100);
+      expect([for (final e in data['entries']) (e['type'], e['amount'], e['paid'], e['balance'])], [
+        ('added_debt', 30.0, null, 180.0),
+        ('payment', 150.0, null, 150.0),
+        ('purchase', 240.0, 40.0, 300.0),
+      ]);
+      expect((await send(PosApiRequests.customerHistory, {...who, 'offset': 2}))['data']['entries'],
+          hasLength(1));
+      expect((await send(PosApiRequests.customerHistory, {'customer_id': 'x'}))['error_code'],
+          PosApiErrors.notFound);
+    });
+
+    test('insights need the PIN, and lock after 5 wrong ones', () async {
+      var now = DateTime(2026, 3, 1, 12);
+      handler = PosApiHandler(
+          stationId: 'station-a', label: 'Caisse', storeId: 1, clock: () => now);
+      await addProduct('111');
+      await LocalSaleService().sellCart(
+        storeId: 1,
+        items: [{...(await stock.getProductByCode('111', 1))!, 'productQuantity': 2}],
+      );
+      final today = DateTime.now().toIso8601String().substring(0, 10);
+      Future<Map<String, dynamic>> ask(Object? pin, {String? from}) => send(
+          PosApiRequests.insights, {'pin': pin, 'from': from ?? today, 'to': today});
+
+      final data = (await ask(privateSpacePin))['data'];
+      expect(data['totals']['revenue'], 240);
+      expect(data['products']['quantity'].single['name'], 'Produit 111');
+      expect((await ask(privateSpacePin, from: 'x'))['error_code'], PosApiErrors.invalid);
+      expect((await ask(privateSpacePin, from: '1900-01-01'))['error_code'], PosApiErrors.invalid);
+
+      for (var i = 0; i < 5; i++) {
+        final wrong = await ask(i == 0 ? null : '0000');
+        expect(wrong['error_code'], PosApiErrors.wrongPin);
+        expect(wrong['data'], isNull);
+      }
+      expect((await ask(privateSpacePin))['error_code'], PosApiErrors.pinLocked);
+      now = now.add(const Duration(seconds: 61));
+      expect((await ask(privateSpacePin))['ok'], isTrue);
     });
 
     test('customer_lookup refuses to guess between two clients', () async {

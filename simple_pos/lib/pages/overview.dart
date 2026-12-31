@@ -6,6 +6,7 @@ import 'package:simple_pos/components/product_matching_dialog.dart';
 import 'package:simple_pos/components/barcode_print.dart';
 import 'package:simple_pos/components/period_selector.dart';
 import 'package:simple_pos/components/product_selection_bar.dart';
+import 'package:simple_pos/pages/insights.dart';
 import 'package:simple_pos/services/local_database/model/tablestock.dart';
 import 'package:simple_pos/services/local_database/model/tablealiases.dart';
 import 'package:simple_pos/services/local_database/model/tablecustomers.dart';
@@ -1021,6 +1022,21 @@ class _POSPageOverviewState extends State<POSPageOverview> {
               label: const Text("تقرير المبيعات"),
               style: ElevatedButton.styleFrom(
                 backgroundColor: Colors.indigo,
+                foregroundColor: Colors.white,
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          fullWidth(
+            ElevatedButton.icon(
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const InsightsPage()),
+              ),
+              icon: Icon(Icons.insights, size: iconSize),
+              label: const Text("تحليلات المتجر"),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.teal.shade700,
                 foregroundColor: Colors.white,
               ),
             ),

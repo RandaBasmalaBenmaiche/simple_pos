@@ -75,6 +75,10 @@ The addressed station broadcasts event **`response`** (wrapped the same way):
 | `customer_search` | `{query}` | `{customers}`, at most 20 |
 | `customer_add_debt` | `{customer_id, amount}` (> 0) | `{customer}` with the new debt |
 | `customer_pay` | `{customer_id, amount}` (> 0, at most the debt) | `{customer}` with the new debt |
+| `customer_create` | `{name, phone?, debt?=0, allow_duplicate?=false}` | `{customer}` |
+| `customer_debtors` | `{offset?=0}` | `{total_debt, count, customers}`, 50 at a time |
+| `customer_history` | `{customer_id, offset?=0}` | `{count, opening_balance, entries}`, 30 at a time |
+| `insights` | `{pin, from, to}` (days, `YYYY-MM-DD`) | see "Insights object" |
 | `create_product` | `{name, code?, price?, buying_price?, quantity?, min_stock?}` (numbers ≥ 0) | `{product}` |
 | `add_stock` | `{code, quantity}` (> 0) | `{product}` with the new quantity |
 
@@ -85,6 +89,10 @@ Notes on each type:
 - **`cart_checkout`** sells the open checkout's cart to a client. `paid_amount` is what they pay now (the cart total: paid in full; 0: all debt) and the rest is added to their debt. `cart_version` is the `version` of the cart shown to the user: if the cart changed since, or was already sold, the answer is `cart_changed` and nothing is recorded.
 - **`customer_*`** requests don't need an open checkout. `customer_search` matches name, phone or number; an empty query returns the newest clients.
 - **`customer_add_debt` / `customer_pay`**: use a UUID as the request `id`. It becomes the record's `sync_id`, so a retry with the same id is counted once even if the POS page was reloaded in between. When no answer arrives, retry with the **same** id, never a new one.
+- **`customer_create`**: the request `id` (a UUID) becomes the client's `sync_id`, so retry a lost answer with the same id. A name already used in the store answers `already_exists` (find that client with `customer_search`); send `allow_duplicate: true` with a **new** id to create it anyway.
+- **`customer_debtors`** lists the clients who owe money, highest debt first. `total_debt` and `count` cover all of them, not only the page.
+- **`customer_history`** is a client's account, newest first. Each entry is `{type, date, amount, paid, balance, voided}`: `type` is `purchase`, `payment` or `added_debt`; `date` is UTC (null when unknown); `paid` only for purchases (null when not recorded); `balance` is the debt right after it. `opening_balance` is the debt before the first entry ("رصيد سابق").
+- **`insights`** needs the Private Space PIN, which the POS checks. A wrong one answers `wrong_pin`; after 5 wrong ones in a row every request answers `pin_locked` for a minute.
 - `cart_add`, `cart_remove` and `cart_checkout` answer `checkout_busy` while the POS is recording a sale; retry a moment later. `cart` is missing from the answers of POS versions older than these requests, which answer `cart_get` with `unknown_type`.
 - **`create_product`** refuses a code that already exists in the store (`already_exists`).
 - **`add_stock`** is an atomic increment, so it is safe while sales are happening.
@@ -92,10 +100,23 @@ Notes on each type:
 ### Customer object
 
 ```json
-{ "id": "<uuid>", "number": 12, "name": "أحمد", "phone": "0550…", "debt": 1500.0 }
+{ "id": "<uuid>", "number": 12, "name": "أحمد", "phone": "0550…", "debt": 1500.0,
+  "code": "2922395021577" }
 ```
 
 `id` is the client's `sync_id`, sent as `customer_id`; `number` is the number this POS shows. A client's card is an EAN-13 computed from `sync_id` (`29` + 10 digits + checksum, `lib/services/customers/customer_code.dart`). A scanner recognises the form (`isCustomerCode`), sends `customer_lookup`, and treats the code as a product when `found` is false.
+
+`code` is the barcode of the client's card; it is missing from older POS versions.
+
+### Insights object
+
+`{from, to, totals, previous, products, restock, restock_count, idle, idle_count, idle_money, customers, weekdays, hours}`, with at most 10 lines per list (`ShopInsights.toJson`, `lib/services/reports/shop_insights.dart`):
+- `totals` / `previous`: `{revenue, profit, invoices, average_invoice}` of the period, and of the period of the same length just before.
+- `products`: `{quantity, revenue, profit}`, each a ranking of `{name, quantity, revenue, profit, missing_cost}`. `missing_cost`: sold without a buying price, so the profit is overstated.
+- `restock`: products finished within 14 days, `{name, stock, days_left, suggested}`.
+- `idle`: products in stock without a sale, `{name, stock, blocked, last_sold}`; `idle_money` is the total of `blocked`.
+- `customers`: `{name, debt, invoices, revenue, profit}`.
+- `weekdays`: average sales of one Monday … Sunday (null: no such day in the period). `hours`: sales by hour, 0–23, in the POS's time.
 
 ### Cart object
 
@@ -122,12 +143,14 @@ Every client on the store's channel receives it; keep the carts of the station y
 | error_code | meaning |
 |---|---|
 | `not_found` | no product with that code in the store |
-| `already_exists` | `create_product` with a code already used |
+| `already_exists` | `create_product` with a code already used, or `customer_create` with a name already used |
 | `invalid` | a missing or invalid field (`message` says which) |
 | `insufficient_stock` | `cart_add` asks for more than is in stock |
 | `checkout_closed` | a cart request while the station's checkout page isn't open |
 | `cart_changed` | `cart_checkout` for a cart that changed or was already sold |
 | `checkout_busy` | a cart change or `cart_checkout` while the station records a sale; retry |
+| `wrong_pin` | `insights` with a wrong PIN |
+| `pin_locked` | too many wrong PINs; wait a minute |
 | `wrong_store` | `store_id` doesn't match the station's store |
 | `unknown_type` | unsupported `type` |
 | `needs_internet` | a request other than `ping` / `cart_*` / `customer_*` sent over Bluetooth |

@@ -6,16 +6,29 @@ import 'package:simple_pos/services/utils/log.dart';
 class DCustomersTable {
   DCustomersTable();
 
+  /// Returns the new client's id. With a [syncId] (a UUID), repeating the call
+  /// returns the client already created instead of adding a second one.
   Future<int?> insertCustomer({
     required int storeId,
     required String name,
     String? phone,
     double debt = 0,
+    String? syncId,
   }) async {
     try {
       final db = await DBfactory.getDatabase();
       final deviceId = await DBfactory.getDeviceId();
       final id = await db.transaction((txn) async {
+        if (syncId != null) {
+          final created = await DBfactory.customersStore.find(
+            txn,
+            finder: Finder(
+              filter: Filter.custom((raw) => raw['sync_id']?.toString() == syncId),
+              limit: 1,
+            ),
+          );
+          if (created.isNotEmpty) return created.first.key;
+        }
         final id = await DBfactory.allocateId(txn, 'customers');
         final record = DBfactory.withSyncMetadata({
           'id': id,
@@ -23,7 +36,7 @@ class DCustomersTable {
           'name': name,
           'phone': phone,
           'debt': debt,
-        }, deviceId: deviceId);
+        }, syncId: syncId, deviceId: deviceId);
         await DBfactory.customersStore.record(id).put(txn, record);
         await DBfactory.queueUpsert(txn, table: 'customers', record: record);
         return id;

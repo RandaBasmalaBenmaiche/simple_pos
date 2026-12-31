@@ -7,6 +7,8 @@ import '../feedback.dart';
 import '../pos_link.dart';
 import '../protocol.dart';
 import '../widgets/customer_sheet.dart';
+import 'debts_page.dart';
+import 'insights_page.dart';
 import '../widgets/format.dart';
 import '../widgets/product_form.dart';
 import '../widgets/product_sheet.dart';
@@ -51,7 +53,8 @@ class _HistoryEntry {
 ///
 /// In both modes, a client's card (or the "زبون" button) opens the client:
 /// sell the cart to them (paid, part paid, or as debt), take a payment, or
-/// add a debt.
+/// add a debt. "الديون" lists the clients who owe money, and (over the
+/// internet only) the app bar opens the shop's insights.
 ///
 /// The quantity goes back to 1 after every scan.
 ///
@@ -263,6 +266,11 @@ class _ScannerPageState extends State<ScannerPage> {
     if (customer != null && mounted) await _openCustomer(customer);
   }
 
+  Future<void> _openPage(Widget page) async {
+    if (_modalOpen) return;
+    await _modal(() => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => page)));
+  }
+
   // ---- cart ----------------------------------------------------------------
 
   /// Loads the station's cart (when its checkout opens, on reconnect, when
@@ -425,11 +433,12 @@ class _ScannerPageState extends State<ScannerPage> {
 
   /// Runs a dialog or sheet with camera scans ignored meanwhile.
   Future<T?> _modal<T>(Future<T?> Function() open) async {
+    final outer = _modalOpen; // a client opened from the debts page
     _modalOpen = true;
     try {
       return await open();
     } finally {
-      _modalOpen = false;
+      _modalOpen = outer;
       _lastCodeAt = DateTime.now(); // don't re-read the code still in view
     }
   }
@@ -485,6 +494,12 @@ class _ScannerPageState extends State<ScannerPage> {
           appBar: AppBar(
             title: Text(station?.label ?? _link.title),
             actions: [
+              if (_link.supportsStock)
+                IconButton(
+                  tooltip: 'تحليلات المتجر',
+                  onPressed: station == null ? null : () => _openPage(InsightsPage(link: _link)),
+                  icon: const Icon(Icons.insights),
+                ),
               ValueListenableBuilder<MobileScannerState>(
                 valueListenable: _camera,
                 builder: (context, state, _) {
@@ -592,6 +607,13 @@ class _ScannerPageState extends State<ScannerPage> {
           onPressed: _link.station.value == null ? null : _findCustomer,
           icon: const Icon(Icons.person_search),
           label: const Text('زبون'),
+        ),
+        FilledButton.tonalIcon(
+          onPressed: _link.station.value == null
+              ? null
+              : () => _openPage(DebtsPage(link: _link, onOpen: _openCustomer)),
+          icon: const Icon(Icons.menu_book),
+          label: const Text('الديون'),
         ),
       ],
     );
