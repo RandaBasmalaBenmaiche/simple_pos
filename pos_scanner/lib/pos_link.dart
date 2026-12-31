@@ -13,8 +13,14 @@ abstract class PosLink {
   /// The station's checkout cart as last received (null: not known yet).
   ValueListenable<CartSnapshot?> get cart;
 
-  /// Sends a request to the station and waits for the answer.
-  Future<PosApiResult> send(String type, [Map<String, dynamic> payload = const {}]);
+  /// Sends a request to the station and waits for the answer. The POS runs a
+  /// given [requestId] once: pass the same one to repeat a request whose
+  /// answer was lost (default: a new id).
+  Future<PosApiResult> send(
+    String type, [
+    Map<String, dynamic> payload = const {},
+    String? requestId,
+  ]);
 
   /// Takes the cart carried by an answer (cart_add / cart_get / cart_remove).
   void acceptResult(PosApiResult result);
@@ -64,8 +70,12 @@ class RealtimePosLink implements PosLink {
   ValueListenable<CartSnapshot?> get cart => _cart;
 
   @override
-  Future<PosApiResult> send(String type, [Map<String, dynamic> payload = const {}]) =>
-      client.send(stationId, type, payload);
+  Future<PosApiResult> send(
+    String type, [
+    Map<String, dynamic> payload = const {},
+    String? requestId,
+  ]) =>
+      client.send(stationId, type, payload, requestId);
 
   @override
   void acceptResult(PosApiResult result) => client.acceptCart(result.cartOf(stationId));

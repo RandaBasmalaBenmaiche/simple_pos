@@ -1,6 +1,6 @@
 # POS API
 
-Other apps can use an **open POS** through this API: look up products, add a scanned item to the checkout's cart, see that cart and remove a line from it, create products and add stock. The phone scanner app (`../pos_scanner`, deployed next to the POS at `…/simple_pos/scanner/`; the checkout's "ماسح الهاتف" chip shows its link and a QR code) is the first client.
+Other apps can use an **open POS** through this API: look up products, add a scanned item to the checkout's cart, see that cart and remove a line from it, sell it to a client (paid or as debt), see a client's debt, take a payment or add a debt, create products and add stock. The phone scanner app (`../pos_scanner`, deployed next to the POS at `…/simple_pos/scanner/`; the checkout's "ماسح الهاتف" chip shows its link and a QR code) is the first client.
 
 The POS stays the only app that writes data. Each request runs through the same code as the POS screens, so stock checks, low-stock alerts and offline-first sync all apply. Nothing is hosted: the transport is a Supabase Realtime channel.
 
@@ -8,7 +8,7 @@ Server code: `lib/services/pos_api/` (`pos_api_protocol.dart` wire format, `pos_
 
 ## Requirements
 
-- The POS is running in **online** mode and signed in. Its checkout page must be open for `cart_add`, `cart_get` and `cart_remove`.
+- The POS is running in **online** mode and signed in. Its checkout page must be open for the `cart_*` requests.
 - The client signs in to the same Supabase project (`signInWithPassword`). Channels are **private**: the RLS policies at the end of `supabase/schema.sql` let only authenticated users join them. Also turn off "Allow public access" under Realtime settings in the Supabase dashboard.
 
 ## Channel
@@ -70,6 +70,11 @@ The addressed station broadcasts event **`response`** (wrapped the same way):
 | `cart_add` | `{code, quantity?=1}` (integer ≥ 1) | `{name, price, cart_quantity, cart_total, cart}` |
 | `cart_get` | none | `{cart}` |
 | `cart_remove` | `{line_id}` | `{removed, cart}` |
+| `cart_checkout` | `{customer_id, paid_amount, cart_version}` | `{total, paid, cart, customer}` |
+| `customer_lookup` | `{code}` | `{found: false}` or `{found: true, customer}` |
+| `customer_search` | `{query}` | `{customers}`, at most 20 |
+| `customer_add_debt` | `{customer_id, amount}` (> 0) | `{customer}` with the new debt |
+| `customer_pay` | `{customer_id, amount}` (> 0, at most the debt) | `{customer}` with the new debt |
 | `create_product` | `{name, code?, price?, buying_price?, quantity?, min_stock?}` (numbers ≥ 0) | `{product}` |
 | `add_stock` | `{code, quantity}` (> 0) | `{product}` with the new quantity |
 
@@ -77,9 +82,20 @@ Notes on each type:
 - **`cart_add`** adds the product to the cart of the open checkout page, exactly as if its barcode had been typed there. It checks stock, including what is already in the cart. If the code isn't known locally, the POS syncs once and retries, so a product created a moment ago is found.
 - **`cart_get`** returns the checkout's cart (see "Cart object"). A client shows it when the station's `checkout_open` turns true and after reconnecting; after that the pushed `cart` events keep it current.
 - **`cart_remove`** removes the whole line `line_id` (a customer changed their mind), exactly like the POS's "حذف" button. A line that is already gone (removed on the POS, or sold) is not an error: `removed` is false and `cart` is the current cart.
-- `cart_add` and `cart_remove` answer `checkout_busy` while the POS is recording a sale; retry a moment later. `cart` is missing from the answers of POS versions older than these requests, which answer `cart_get` with `unknown_type`.
+- **`cart_checkout`** sells the open checkout's cart to a client. `paid_amount` is what they pay now (the cart total: paid in full; 0: all debt) and the rest is added to their debt. `cart_version` is the `version` of the cart shown to the user: if the cart changed since, or was already sold, the answer is `cart_changed` and nothing is recorded.
+- **`customer_*`** requests don't need an open checkout. `customer_search` matches name, phone or number; an empty query returns the newest clients.
+- **`customer_add_debt` / `customer_pay`**: use a UUID as the request `id`. It becomes the record's `sync_id`, so a retry with the same id is counted once even if the POS page was reloaded in between. When no answer arrives, retry with the **same** id, never a new one.
+- `cart_add`, `cart_remove` and `cart_checkout` answer `checkout_busy` while the POS is recording a sale; retry a moment later. `cart` is missing from the answers of POS versions older than these requests, which answer `cart_get` with `unknown_type`.
 - **`create_product`** refuses a code that already exists in the store (`already_exists`).
 - **`add_stock`** is an atomic increment, so it is safe while sales are happening.
+
+### Customer object
+
+```json
+{ "id": "<uuid>", "number": 12, "name": "أحمد", "phone": "0550…", "debt": 1500.0 }
+```
+
+`id` is the client's `sync_id`, sent as `customer_id`; `number` is the number this POS shows. A client's card is an EAN-13 computed from `sync_id` (`29` + 10 digits + checksum, `lib/services/customers/customer_code.dart`). A scanner recognises the form (`isCustomerCode`), sends `customer_lookup`, and treats the code as a product when `found` is false.
 
 ### Cart object
 
@@ -110,10 +126,11 @@ Every client on the store's channel receives it; keep the carts of the station y
 | `invalid` | a missing or invalid field (`message` says which) |
 | `insufficient_stock` | `cart_add` asks for more than is in stock |
 | `checkout_closed` | a cart request while the station's checkout page isn't open |
-| `checkout_busy` | `cart_add` / `cart_remove` while the station records a sale; retry |
+| `cart_changed` | `cart_checkout` for a cart that changed or was already sold |
+| `checkout_busy` | a cart change or `cart_checkout` while the station records a sale; retry |
 | `wrong_store` | `store_id` doesn't match the station's store |
 | `unknown_type` | unsupported `type` |
-| `needs_internet` | a request other than `ping` / `cart_*` sent over Bluetooth |
+| `needs_internet` | a request other than `ping` / `cart_*` / `customer_*` sent over Bluetooth |
 | `internal` | unexpected failure on the POS |
 
 If no response arrives within ~10 s, assume the station closed or went offline and pick a station again.
@@ -180,4 +197,4 @@ The receiver rebuilds whole messages and drops a message missing a chunk; a requ
 | `response` | POS → phone | the response envelope, as over Realtime |
 | `cart` | POS → phone | the cart object with `station_id`, as in [Cart push](#cart-push); only the newest pending one is sent |
 
-Only `ping`, `cart_add`, `cart_get` and `cart_remove` are served over Bluetooth. Every other type answers `needs_internet`: stock changes need the internet. The phone waits 7 s for a response, then sends the request again once with the same id.
+Only `ping`, the `cart_*` and the `customer_*` requests are served over Bluetooth. Every other type answers `needs_internet`: stock changes need the internet. The phone waits 7 s for a response, then sends the request again once with the same id.

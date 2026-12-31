@@ -97,11 +97,15 @@ class BluetoothPeerSession {
   /// Sends a request and waits for its answer. A lost message is sent again
   /// with the same id (the POS answers a repeated id without running it
   /// twice).
-  Future<PosApiResult> request(String type, [Map<String, dynamic> payload = const {}]) async {
+  Future<PosApiResult> request(
+    String type, [
+    Map<String, dynamic> payload = const {},
+    String? requestId,
+  ]) async {
     if (!attached) {
       return PosApiResult.failure(PosApiErrors.notConnected, 'نقطة البيع غير متصلة بالبلوتوث');
     }
-    final id = _uuid.v4();
+    final id = requestId ?? _uuid.v4();
     final completer = _pending.register(id);
     final envelope = {'id': id, 'type': type, 'payload': payload};
     try {

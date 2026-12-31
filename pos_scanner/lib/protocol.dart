@@ -20,6 +20,11 @@ abstract final class PosApiRequests {
   static const cartAdd = 'cart_add';
   static const cartGet = 'cart_get';
   static const cartRemove = 'cart_remove';
+  static const cartCheckout = 'cart_checkout';
+  static const customerLookup = 'customer_lookup';
+  static const customerSearch = 'customer_search';
+  static const customerAddDebt = 'customer_add_debt';
+  static const customerPay = 'customer_pay';
   static const createProduct = 'create_product';
   static const addStock = 'add_stock';
 }
@@ -31,8 +36,9 @@ abstract final class PosApiErrors {
   static const insufficientStock = 'insufficient_stock';
   static const checkoutClosed = 'checkout_closed';
   static const checkoutBusy = 'checkout_busy';
+  static const cartChanged = 'cart_changed';
 
-  /// Refused over Bluetooth: only the sale requests work offline.
+  /// Refused over Bluetooth: only sale and client requests work offline.
   static const needsInternet = 'needs_internet';
   static const wrongStore = 'wrong_store';
   static const unknownType = 'unknown_type';
@@ -108,6 +114,46 @@ class ApiProduct {
         minStock: _d(json['min_stock']).round(),
         isActive: json['is_active'] != false,
       );
+}
+
+/// A client as the API returns it. [id] identifies them in requests; [number]
+/// is the number the POS shows.
+class ApiCustomer {
+  const ApiCustomer({
+    required this.id,
+    required this.number,
+    required this.name,
+    required this.phone,
+    required this.debt,
+  });
+
+  final String id;
+  final int number;
+  final String name;
+  final String phone;
+  final double debt;
+
+  factory ApiCustomer.fromJson(Map<String, dynamic> json) => ApiCustomer(
+        id: json['id']?.toString() ?? '',
+        number: ApiProduct._d(json['number']).round(),
+        name: json['name']?.toString() ?? '',
+        phone: json['phone']?.toString() ?? '',
+        debt: ApiProduct._d(json['debt']),
+      );
+}
+
+final RegExp _customerCodePattern = RegExp(r'^29\d{11}$');
+
+/// Whether [code] has the form of a client card: an EAN-13 starting with 29
+/// (copy of simple_pos/lib/services/customers/customer_code.dart). The POS
+/// says whether it really is a client.
+bool isCustomerCode(String code) {
+  if (!_customerCodePattern.hasMatch(code)) return false;
+  var sum = 0;
+  for (var i = 0; i < 12; i++) {
+    sum += int.parse(code[i]) * (i.isEven ? 1 : 3);
+  }
+  return (10 - sum % 10) % 10 == int.parse(code[12]);
 }
 
 /// One line of a station's checkout cart.
@@ -212,6 +258,16 @@ class PosApiResult {
   CartSnapshot? cartOf(String stationId) => data['cart'] is Map
       ? CartSnapshot.fromJson(Map<String, dynamic>.from(data['cart'] as Map), stationId: stationId)
       : null;
+
+  ApiCustomer? get customer => data['customer'] is Map
+      ? ApiCustomer.fromJson(Map<String, dynamic>.from(data['customer'] as Map))
+      : null;
+
+  List<ApiCustomer> get customers => [
+        if (data['customers'] is List)
+          for (final customer in data['customers'] as List)
+            if (customer is Map) ApiCustomer.fromJson(Map<String, dynamic>.from(customer)),
+      ];
 
   ApiProduct? get product => data['product'] is Map
       ? ApiProduct.fromJson(Map<String, dynamic>.from(data['product'] as Map))

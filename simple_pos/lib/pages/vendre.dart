@@ -16,6 +16,7 @@ import 'package:simple_pos/components/addCustomerDialog.dart';
 import 'package:simple_pos/components/phone_scanner_dialog.dart';
 import 'package:simple_pos/services/local_database/model/tablecustomers.dart';
 import 'package:simple_pos/services/checkout/checkout_cart.dart';
+import 'package:simple_pos/services/customers/customer_code.dart';
 import 'package:simple_pos/services/cubits/storeCubit.dart';
 import 'package:simple_pos/services/cubits/notification_cubit.dart';
 import 'package:simple_pos/services/formatters/display_formatters.dart';
@@ -77,6 +78,24 @@ class _POSPageState extends State<POSPage> {
     }
 
     Map<String, dynamic>? product;
+
+    // A client card scanned with the shop's scanner selects that client.
+    if (isCustomerCode(codeInput)) {
+      final clients = await DCustomersTable().getCustomersByCode(codeInput, store);
+      if (!mounted) return;
+      if (clients.length > 1) {
+        codeController.clear();
+        _showError("هذا الكود مشترك بين أكثر من زبون: اختر الزبون بالاسم");
+        return;
+      }
+      if (clients.isNotEmpty) {
+        setState(() {
+          _selectedClient = clients.single;
+          codeController.clear();
+        });
+        return;
+      }
+    }
 
     // Priority: code first, fallback to name
     if (codeInput.isNotEmpty) {
@@ -212,6 +231,41 @@ class _POSPageState extends State<POSPage> {
     return {'removed': removed, 'cart': _cart.snapshot()};
   }
 
+  /// The cart sold to a client from the phone app (POS API `cart_checkout`).
+  Future<Map<String, dynamic>> _remoteCheckout({
+    required Map<String, dynamic> customer,
+    required double paidAmount,
+    required int cartVersion,
+  }) async {
+    _ensureCheckoutUsable();
+    if (_cart.isEmpty) {
+      throw const PosApiException(PosApiErrors.cartChanged, 'السلة فارغة: ربما تم البيع مسبقاً');
+    }
+    if (_cart.version != cartVersion) {
+      throw const PosApiException(PosApiErrors.cartChanged, 'تغيرت السلة: راجع المبلغ ثم أعد المحاولة');
+    }
+    if (paidAmount > _cart.total + 0.005) {
+      throw const PosApiException(PosApiErrors.invalid, 'المبلغ المدفوع أكبر من مجموع الفاتورة');
+    }
+    final paid = paidAmount.clamp(0, _cart.total).toDouble();
+    final store = BlocProvider.of<StoreCubit>(context, listen: false).state;
+    final LocalSaleResult result;
+    try {
+      result = await _recordSale(store: store, customer: customer, paidAmount: paid);
+    } on LocalSaleException catch (e) {
+      throw PosApiException(PosApiErrors.invalid, e.message);
+    }
+    if (mounted) {
+      final debt = result.total - paid;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        duration: const Duration(seconds: 4),
+        content: Text("📱 تم البيع لـ ${customer['name']}: ${DisplayFormatters.price(result.total)} دج"
+            "${debt > 0 ? '، الدين المضاف ${DisplayFormatters.price(debt)} دج' : ''}"),
+      ));
+    }
+    return {'total': result.total, 'paid': paid, 'cart': _cart.snapshot()};
+  }
+
   void _clearInputs() {
     codeController.clear();
     nameController.clear();
@@ -222,38 +276,47 @@ class _POSPageState extends State<POSPage> {
     await _commitSale(store: store);
   }
 
+  /// Records the sale of the cart, then empties it. Throws when refused
+  /// (nothing changed then). The caller checks [_selling] first.
+  Future<LocalSaleResult> _recordSale({
+    required int store,
+    Map<String, dynamic>? customer,
+    double? paidAmount,
+  }) async {
+    final LocalSaleResult result;
+    _selling = true;
+    try {
+      result = await _localSaleService.sellCart(
+        storeId: store,
+        items: List<Map<String, dynamic>>.from(_cart.items),
+        customer: customer,
+        paidAmount: paidAmount,
+      );
+    } finally {
+      _selling = false;
+    }
+    if (mounted) {
+      context.read<NotificationCubit>().refreshNotifications(store);
+      _changeCart(() {
+        _cart.clear();
+        _selectedClient = null;
+        payingController.clear();
+      });
+    }
+    return result;
+  }
+
   Future<int?> _commitSale({required int store, double? paidAmount}) async {
     if (_cart.isEmpty || _selling) {
       return null;
     }
 
     try {
-      final LocalSaleResult result;
-      _selling = true;
-      try {
-        result = await _localSaleService.sellCart(
-          storeId: store,
-          items: List<Map<String, dynamic>>.from(_cart.items),
-          customer: _selectedClient,
-          paidAmount: paidAmount,
-        );
-      } finally {
-        _selling = false;
-      }
-
-      if (mounted) {
-        context.read<NotificationCubit>().refreshNotifications(store);
-      }
-
-      if (!mounted) {
-        return result.invoiceId;
-      }
-
-      _changeCart(() {
-        _cart.clear();
-        _selectedClient = null;
-        payingController.clear();
-      });
+      final result = await _recordSale(
+        store: store,
+        customer: _selectedClient,
+        paidAmount: paidAmount,
+      );
       return result.invoiceId;
     } on LocalSaleException catch (error) {
       if (!mounted) {
@@ -282,6 +345,20 @@ class _POSPageState extends State<POSPage> {
       );
       return null;
     }
+  }
+
+  /// "كله دين": the whole cart goes to the selected client's debt.
+  Future<void> _sellAllOnCredit(int store) async {
+    if (_selectedClient == null) {
+      _showError("يجب اختيار زبون من اجل هذه الخدمة");
+      return;
+    }
+    final invoiceId = await _commitSale(store: store, paidAmount: 0);
+    if (!mounted || invoiceId == null) return;
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (context) => InvoicePreviewPage(invoiceId: invoiceId)),
+    );
   }
 
   Future<void> _loadItems() async {
@@ -476,14 +553,13 @@ class _POSPageState extends State<POSPage> {
                           icon: const Icon(Icons.add_circle, color: Colors.blue, size: 30),
                           onPressed: () {
                             showAddCustomerDialog(context, (name, phone, debt) async {
-                              await DCustomersTable().insertCustomer(
+                              return DCustomersTable().insertCustomer(
                                 storeId: currentStoreId,
                                 name: name,
                                 phone: phone,
                                 debt: double.tryParse(debt) ?? 0,
                               );
-                              // ClientSelector should handle the update via real-time or store reload
-                            });
+                            }, showCardAfterCreate: true);
                           },
                           tooltip: "إضافة عميل سريع",
                         ),
@@ -579,6 +655,11 @@ class _POSPageState extends State<POSPage> {
                               });
                             }
                           },
+                        ),
+                        const SizedBox(width: 10),
+                        CustomActionButton(
+                          text: "كله دين",
+                          onPressed: () => _sellAllOnCredit(currentStoreId),
                         ),
                         const SizedBox(width: 10),
                         CustomActionButton(
@@ -708,6 +789,18 @@ class _CheckoutApi implements PosCheckout {
 
   @override
   Future<Map<String, dynamic>> remove(String lineId) => _page._remoteCartRemove(lineId);
+
+  @override
+  Future<Map<String, dynamic>> checkout({
+    required Map<String, dynamic> customer,
+    required double paidAmount,
+    required int cartVersion,
+  }) =>
+      _page._remoteCheckout(
+        customer: customer,
+        paidAmount: paidAmount,
+        cartVersion: cartVersion,
+      );
 
   @override
   Map<String, dynamic> cart() => _page._cart.snapshot();

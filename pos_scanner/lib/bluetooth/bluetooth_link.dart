@@ -73,8 +73,12 @@ class BluetoothPosLink implements PosLink {
   ValueListenable<CartSnapshot?> get cart => session.cart;
 
   @override
-  Future<PosApiResult> send(String type, [Map<String, dynamic> payload = const {}]) =>
-      session.request(type, payload);
+  Future<PosApiResult> send(
+    String type, [
+    Map<String, dynamic> payload = const {},
+    String? requestId,
+  ]) =>
+      session.request(type, payload, requestId);
 
   @override
   void acceptResult(PosApiResult result) =>

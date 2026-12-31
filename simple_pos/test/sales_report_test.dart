@@ -156,6 +156,21 @@ void main() {
     expect(report.days[1].debtPaid, 100);
   });
 
+  test('a typed debt (negative payment) is new debt, not a payment', () {
+    final report = SalesReportService.build(
+      period: days(DateTime(2026, 3, 1), DateTime(2026, 3, 1)),
+      invoices: const [],
+      itemsByInvoice: const {},
+      payments: [
+        {'payment_date': at(2026, 3, 1, 9), 'amount_paid': 250},
+        {'payment_date': at(2026, 3, 1, 10), 'amount_paid': -80},
+      ],
+    );
+    expect(report.debtPaid, 250);
+    expect(report.newDebt, 80);
+    expect(report.days.single.newDebt, 80);
+  });
+
   test('products are grouped by code and name, sorted by revenue', () {
     final report = SalesReportService.build(
       period: days(DateTime(2026, 3, 1), DateTime(2026, 3, 2)),

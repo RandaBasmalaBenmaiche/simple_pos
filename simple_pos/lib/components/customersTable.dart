@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
 import 'package:simple_pos/components/scrollArrowButtons.dart';
 import 'package:simple_pos/services/formatters/display_formatters.dart';
 import 'package:simple_pos/styles/my_colors.dart';
@@ -8,7 +9,13 @@ class POSCustomersTable extends StatefulWidget {
   final Function(int index) onDelete;
   final Function(int index) onEdit;
   final Function(int index) onPayDebt;
-  final Function(int index) onViewPayments;
+  /// Opens the client's account (history, card).
+  final Function(int index) onOpenAccount;
+
+  /// Clients ticked for printing their cards (local ids).
+  final Set<int> selected;
+  final void Function(int id, bool selected) onSelect;
+  final Map<int, DateTime> lastPayments;
 
   const POSCustomersTable({
     super.key,
@@ -16,7 +23,10 @@ class POSCustomersTable extends StatefulWidget {
     required this.onDelete,
     required this.onEdit,
     required this.onPayDebt,
-    required this.onViewPayments,
+    required this.onOpenAccount,
+    required this.selected,
+    required this.onSelect,
+    required this.lastPayments,
   });
 
   @override
@@ -24,6 +34,7 @@ class POSCustomersTable extends StatefulWidget {
 }
 
 class _POSCustomersTableState extends State<POSCustomersTable> {
+  static final DateFormat _dayFormat = DateFormat('yyyy-MM-dd');
   final ScrollController _scrollController = ScrollController();
 
   @override
@@ -61,11 +72,13 @@ class _POSCustomersTableState extends State<POSCustomersTable> {
             ),
             child: const Row(
               children: [
+                SizedBox(width: 48),
                 Expanded(flex: 2, child: Text("الدين", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 18))),
+                Expanded(flex: 3, child: Text("آخر تسديد", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 18))),
                 Expanded(flex: 3, child: Text("الهاتف", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 18))),
                 Expanded(flex: 4, child: Text("الإسم", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 18))),
                 Expanded(flex: 2, child: Text("ID", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 18))),
-                SizedBox(width: 108),
+                SizedBox(width: 192),
               ],
             ),
           ),
@@ -84,6 +97,8 @@ class _POSCustomersTableState extends State<POSCustomersTable> {
               separatorBuilder: (_, __) => const SizedBox(height: 10),
               itemBuilder: (context, index) {
                 final customer = widget.customers[index];
+                final id = customer['id'] as int;
+                final lastPayment = widget.lastPayments[id];
                 return Container(
                   padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
                   decoration: BoxDecoration(
@@ -93,11 +108,24 @@ class _POSCustomersTableState extends State<POSCustomersTable> {
                   ),
                   child: Row(
                     children: [
+                      SizedBox(
+                        width: 48,
+                        child: Checkbox(
+                          value: widget.selected.contains(id),
+                          onChanged: (value) => widget.onSelect(id, value ?? false),
+                        ),
+                      ),
                       Expanded(
                         flex: 2,
                         child: Text(
                           DisplayFormatters.price(customer['debt']),
                           style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                        ),
+                      ),
+                      Expanded(
+                        flex: 3,
+                        child: Text(
+                          lastPayment == null ? '—' : _dayFormat.format(lastPayment),
                         ),
                       ),
                       Expanded(
@@ -116,8 +144,9 @@ class _POSCustomersTableState extends State<POSCustomersTable> {
                         child: Text(DisplayFormatters.customerId(customer['id'])),
                       ),
                       IconButton(
+                        tooltip: "حساب الزبون وبطاقته",
                         icon: const Icon(Icons.history, color: Colors.orange),
-                        onPressed: () => widget.onViewPayments(index),
+                        onPressed: () => widget.onOpenAccount(index),
                       ),
                       IconButton(
                         icon: const Icon(Icons.edit, color: Colors.blue),

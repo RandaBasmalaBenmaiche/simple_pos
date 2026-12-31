@@ -10,7 +10,10 @@ import 'package:simple_pos/components/myAppBar.dart';
 import 'package:simple_pos/components/customersTable.dart';
 import 'package:simple_pos/components/payDebtDialog.dart';
 import 'package:simple_pos/components/sellButton.dart';
-import 'package:simple_pos/components/paymentHistoryDialog.dart';
+import 'package:simple_pos/components/customer_card.dart';
+import 'package:simple_pos/pages/customer_account.dart';
+import 'package:simple_pos/services/customers/customer_list.dart';
+import 'package:simple_pos/services/local_database/model/tabledebt.dart';
 import 'package:simple_pos/services/cubits/storeCubit.dart';
 import 'package:simple_pos/services/local_database/model/tablecustomers.dart';
 import 'package:simple_pos/services/platform/download_text.dart';
@@ -28,8 +31,11 @@ class POSPageCustomers extends StatefulWidget {
 }
 
 class _POSPageCustomersState extends State<POSPageCustomers> {
-  List<Map<String, dynamic>> customers = [];
   List<Map<String, dynamic>> allCustomers = [];
+  Map<int, DateTime> _lastPayments = {};
+  final Set<int> _selected = {};
+  CustomerSort _sort = CustomerSort.newest;
+  bool _onlyWithDebt = false;
   TextEditingController searchController = TextEditingController();
   StreamSubscription<Set<String>>? _realtimeSub;
   final CustomerAccountService _customerAccountService =
@@ -60,27 +66,38 @@ class _POSPageCustomersState extends State<POSPageCustomers> {
 
   Future<void> _loadCustomers(int store) async {
     final rawCustomers = await DCustomersTable().getCustomers(store);
+    final payments = await DDebtPaymentsTable().getPaymentsByStore(store);
+    if (!mounted) return;
     setState(() {
-      customers = List.from(rawCustomers);
-      allCustomers = List.from(rawCustomers);
+      allCustomers = rawCustomers;
+      _lastPayments = lastPaymentDates(payments);
+      final ids = {for (final c in rawCustomers) c['id']};
+      _selected.removeWhere((id) => !ids.contains(id));
     });
   }
 
-  void _onSearchChanged() {
-    final query = searchController.text.toLowerCase();
+  void _onSearchChanged() => setState(() {});
 
-    if (query.isEmpty) {
-      setState(() => customers = List.from(allCustomers));
+  /// What the table shows: searched, filtered and sorted.
+  List<Map<String, dynamic>> get customers => arrangeCustomers(
+        allCustomers,
+        query: searchController.text,
+        onlyWithDebt: _onlyWithDebt,
+        sort: _sort,
+        lastPayments: _lastPayments,
+      );
+
+  Future<void> _printSelected(
+    Future<void> Function(BuildContext, Iterable<Map<String, dynamic>>) printer,
+  ) async {
+    final chosen = allCustomers.where((c) => _selected.contains(c['id'])).toList();
+    if (chosen.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('اختر العملاء أولاً من المربعات في الجدول')),
+      );
       return;
     }
-
-    final filtered = allCustomers.where((customer) {
-      final name = customer['name'].toString().toLowerCase();
-      final phone = customer['phone']?.toString().toLowerCase() ?? '';
-      return name.contains(query) || phone.contains(query);
-    }).toList();
-
-    setState(() => customers = filtered);
+    await printer(context, chosen);
   }
 
   // ================= Export Customers CSV =================
@@ -183,6 +200,7 @@ Future<void> importCustomersFromCSV(int storeId) async {
   @override
   Widget build(BuildContext context) {
     final store = context.watch<StoreCubit>().state;
+    final customers = this.customers;
 
     return Scaffold(
       appBar: const CustomPOSAppBar(showReturnButton: true, showTitle: false),
@@ -221,14 +239,15 @@ Future<void> importCustomersFromCSV(int storeId) async {
                     text: "إضافة عميل",
                     onPressed: () {
                       showAddCustomerDialog(context, (name, phone , debt) async {
-                        await DCustomersTable().insertCustomer(
+                        final id = await DCustomersTable().insertCustomer(
                           storeId: store,
                           name: name,
                           phone: phone,
-                          debt: double.parse(debt),
+                          debt: double.tryParse(debt) ?? 0,
                         );
                         await _loadCustomers(store);
-                      }, showIdAfterCreate: true);
+                        return id;
+                      }, showCardAfterCreate: true);
                     },
                   ),
                   const SizedBox(width: 10),
@@ -245,11 +264,42 @@ Future<void> importCustomersFromCSV(int storeId) async {
                       await importCustomersFromCSV(store);
                     },
                   ),
+                  const SizedBox(width: 10),
+                  CustomActionButton(
+                    text: _selected.isEmpty
+                        ? "طباعة البطاقات"
+                        : "طباعة البطاقات (${_selected.length})",
+                    onPressed: () => _printSelected(printCustomerCards),
+                  ),
+                  const SizedBox(width: 10),
+                  CustomActionButton(
+                    text: "طباعة الملصقات",
+                    onPressed: () => _printSelected(printCustomerLabels),
+                  ),
                 ],
               ),
             ),
 
-            const SizedBox(height: 20),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                for (final sort in CustomerSort.values)
+                  ChoiceChip(
+                    label: Text(sort.label),
+                    selected: _sort == sort,
+                    onSelected: (_) => setState(() => _sort = sort),
+                  ),
+                FilterChip(
+                  label: const Text("عليهم دين"),
+                  selected: _onlyWithDebt,
+                  onSelected: (value) => setState(() => _onlyWithDebt = value),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
 
             // Customers Table
             Flexible(
@@ -279,9 +329,19 @@ Future<void> importCustomersFromCSV(int storeId) async {
                       await _loadCustomers(store);
                     });
                   },
-                  onViewPayments: (index) {
-                    final customer = customers[index];
-                    showPaymentHistoryDialog(context, customer);
+                  selected: _selected,
+                  onSelect: (id, selected) => setState(
+                      () => selected ? _selected.add(id) : _selected.remove(id)),
+                  lastPayments: _lastPayments,
+                  onOpenAccount: (index) async {
+                    await Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) =>
+                            CustomerAccountPage(customerId: customers[index]['id'] as int),
+                      ),
+                    );
+                    await _loadCustomers(store);
                   },
                   onDelete: (index) async {
                     final confirm = await showDialog<bool>(
@@ -310,9 +370,6 @@ Future<void> importCustomersFromCSV(int storeId) async {
                       final customer = customers[index];
                       await DCustomersTable().deleteCustomer(customer['id']);
 
-                      setState(() {
-                        allCustomers.removeAt(index);
-                      });
                       await _loadCustomers(store);
                     }
                   },

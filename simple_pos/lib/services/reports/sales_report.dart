@@ -49,7 +49,7 @@ class SalesReport {
   final double profit;
   final int invoiceCount;
 
-  /// Debt customers took on through credit sales in the period.
+  /// Debt customers took on in the period: credit sales and typed debts.
   final double newDebt;
 
   /// Debt payments received in the period.
@@ -164,6 +164,12 @@ class SalesReportService {
       final index = _dayIndex(payment['payment_date'], range);
       if (index == null) continue;
       final amount = _num(payment['amount_paid']);
+      if (amount < 0) {
+        // A debt typed by hand, not a payment (see isTypedDebt).
+        newDebt -= amount;
+        days[index].newDebt -= amount;
+        continue;
+      }
       debtPaid += amount;
       days[index].debtPaid += amount;
     }

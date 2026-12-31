@@ -94,6 +94,7 @@ class PosApiClient {
     String stationId,
     String type, [
     Map<String, dynamic> payload = const {},
+    String? requestId,
   ]) async {
     final channel = _channel;
     final storeId = _storeId;
@@ -101,7 +102,7 @@ class PosApiClient {
       return PosApiResult.failure(PosApiErrors.notConnected, 'غير متصل');
     }
 
-    final id = _uuid.v4();
+    final id = requestId ?? _uuid.v4();
     final completer = _pending.register(id);
     final request = buildRequest(
       id: id,

@@ -128,7 +128,11 @@ class _ClientSelectorState extends State<ClientSelector> {
       return;
     }
 
-    final client = await DCustomersTable().getCustomerById(id);
+    // A scanned card, or a typed number.
+    final byCode = await DCustomersTable().getCustomersByCode(idString, widget.storeId);
+    final client =
+        byCode.length == 1 ? byCode.single : await DCustomersTable().getCustomerById(id);
+    if (!mounted) return;
     if (client != null) {
       _selectClient(client);
     } else {
@@ -239,6 +243,10 @@ class _ClientSelectorState extends State<ClientSelector> {
             ClientInputFormatter(onSpacePressed: _handleSpacePress),
           ],
           onChanged: _onTextChanged,
+          // A card scanner ends with Enter.
+          onSubmitted: (value) {
+            if (_selectedClient == null) _handleSpacePress(value);
+          },
         ),
         if (_errorMessage != null)
           Padding(

@@ -1,5 +1,5 @@
-/// Every PDF the app prints: invoices, barcode labels and the low-stock
-/// report.
+/// Every PDF the app prints: invoices, barcode labels, client cards and
+/// statements, and the low-stock report.
 ///
 /// Pages import this library `deferred as pdf_documents` and call
 /// `await pdf_documents.loadLibrary()` first, so the pdf / printing /
@@ -194,6 +194,173 @@ Future<Uint8List> _buildBarcodeLabelsPdf(
               ),
           ],
         ),
+      ],
+    ),
+  );
+  return pdf.save();
+}
+
+// ---------------------------------------------------------------------------
+// Client cards and statements
+// ---------------------------------------------------------------------------
+
+typedef CustomerCardData = ({String shop, String name, String number, String code});
+
+/// Prints wallet-size cards (85.6 × 54 mm), ten per A4 page.
+Future<void> printCustomerCards(List<CustomerCardData> cards) async {
+  if (cards.isEmpty) return;
+  final font = await _loadArabicFont();
+  await _print(await compute(buildCustomerCardsPdf, (font: font, cards: cards)));
+}
+
+@visibleForTesting
+Future<Uint8List> buildCustomerCardsPdf(
+  ({Uint8List font, List<CustomerCardData> cards}) input,
+) {
+  final ttf = _fontFrom(input.font);
+  final pdf = pw.Document();
+  pw.Widget line(String text, double size, {bool bold = false, bool arabic = false}) => pw.Text(
+        text,
+        maxLines: 1,
+        textAlign: pw.TextAlign.center,
+        textDirection: arabic ? pw.TextDirection.rtl : pw.TextDirection.ltr,
+        style: pw.TextStyle(
+          font: ttf,
+          fontSize: size,
+          fontWeight: bold ? pw.FontWeight.bold : null,
+        ),
+      );
+  pdf.addPage(
+    pw.MultiPage(
+      pageFormat: PdfPageFormat.a4,
+      margin: const pw.EdgeInsets.symmetric(
+        horizontal: 12 * PdfPageFormat.mm,
+        vertical: 10 * PdfPageFormat.mm,
+      ),
+      build: (context) => [
+        pw.Wrap(
+          spacing: 4 * PdfPageFormat.mm,
+          runSpacing: 1 * PdfPageFormat.mm,
+          children: [
+            for (final card in input.cards)
+              pw.Container(
+                width: 85.6 * PdfPageFormat.mm,
+                height: 53.9 * PdfPageFormat.mm,
+                padding: const pw.EdgeInsets.all(3 * PdfPageFormat.mm),
+                // The border is the cutting line.
+                decoration: pw.BoxDecoration(
+                  border: pw.Border.all(width: 0.5, color: PdfColors.grey),
+                  borderRadius: pw.BorderRadius.circular(3 * PdfPageFormat.mm),
+                ),
+                child: pw.Column(
+                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                  children: [
+                    line(card.shop, 9),
+                    pw.SizedBox(
+                      height: 26,
+                      child: pw.FittedBox(
+                        fit: pw.BoxFit.scaleDown,
+                        child: line(card.name, 15, bold: true, arabic: true),
+                      ),
+                    ),
+                    pw.BarcodeWidget(
+                      barcode: pw.Barcode.ean13(),
+                      data: card.code,
+                      drawText: false,
+                      width: 56 * PdfPageFormat.mm,
+                      height: 17 * PdfPageFormat.mm,
+                    ),
+                    line(card.code, 8),
+                    line('# ${card.number}', 11, bold: true),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ],
+    ),
+  );
+  return pdf.save();
+}
+
+typedef StatementData = ({
+  String shop,
+  String name,
+  String number,
+  String period,
+  String opening,
+  String closing,
+  String purchases,
+  String credit,
+  String addedDebts,
+  String payments,
+
+  /// Date, description, amount, change of the debt, debt after.
+  List<List<String>> rows,
+});
+
+/// Prints a client's account ("كشف حساب").
+Future<void> printCustomerStatement(StatementData statement) async {
+  final font = await _loadArabicFont();
+  await _print(
+    await compute(buildCustomerStatementPdf, (font: font, statement: statement)),
+  );
+}
+
+@visibleForTesting
+Future<Uint8List> buildCustomerStatementPdf(
+  ({Uint8List font, StatementData statement}) input,
+) {
+  final s = input.statement;
+  final ttf = _fontFrom(input.font);
+  final pdf = pw.Document();
+  final normal = pw.TextStyle(font: ttf, fontSize: 11);
+  final bold = pw.TextStyle(font: ttf, fontSize: 13, fontWeight: pw.FontWeight.bold);
+  pdf.addPage(
+    pw.MultiPage(
+      pageFormat: PdfPageFormat.a4,
+      maxPages: 200,
+      textDirection: pw.TextDirection.rtl,
+      // Separate widgets, so a long table continues on the next page.
+      build: (context) => [
+        pw.Text('كشف حساب', style: bold.copyWith(fontSize: 22)),
+        pw.Text(s.shop, style: normal),
+        pw.SizedBox(height: 8),
+        pw.Text('الزبون: ${s.name}', style: bold),
+        pw.Text('رقم الزبون: ${s.number}', style: normal),
+        pw.Text('الفترة: ${s.period}', style: normal),
+        pw.SizedBox(height: 8),
+        pw.Text('رصيد سابق: ${s.opening} دج', style: bold),
+        pw.SizedBox(height: 8),
+        // Columns are listed in reverse: the table is laid out RTL.
+        pw.TableHelper.fromTextArray(
+          headers: ['الدين بعدها', 'تغير الدين', 'المبلغ', 'العملية', 'التاريخ'],
+          data: [
+            for (final row in s.rows)
+              [
+                for (final (column, cell) in row.indexed.toList().reversed)
+                  // LTR, or the sign ends up after the number.
+                  column == 3
+                      ? pw.Text(
+                          cell,
+                          textDirection: pw.TextDirection.ltr,
+                          style: pw.TextStyle(font: ttf, fontSize: 10),
+                        )
+                      : cell,
+              ],
+          ],
+          headerStyle: pw.TextStyle(font: ttf, fontSize: 11, fontWeight: pw.FontWeight.bold),
+          cellStyle: pw.TextStyle(font: ttf, fontSize: 10),
+          cellAlignment: pw.Alignment.center,
+          border: pw.TableBorder.all(width: 0.5),
+        ),
+        pw.SizedBox(height: 12),
+        pw.Text('مجموع المشتريات: ${s.purchases} دج', style: normal),
+        pw.Text('منها بالدين: ${s.credit} دج', style: normal),
+        pw.Text('ديون مضافة: ${s.addedDebts} دج', style: normal),
+        pw.Text('مجموع التسديدات: ${s.payments} دج', style: normal),
+        pw.SizedBox(height: 6),
+        pw.Text('الدين المتبقي: ${s.closing} دج', style: bold.copyWith(fontSize: 16)),
       ],
     ),
   );

@@ -1,6 +1,8 @@
 import 'dart:collection';
 
+import '../local_database/model/tablecustomers.dart';
 import '../local_database/model/tablestock.dart';
+import '../transactions/customer_account_service.dart';
 import '../utils/log.dart';
 import 'pos_api_protocol.dart';
 
@@ -14,6 +16,15 @@ abstract class PosCheckout {
   /// Removes the cart line [lineId]. Returns `{removed, cart}`; `removed` is
   /// false when the line was already gone.
   Future<Map<String, dynamic>> remove(String lineId);
+
+  /// Sells the cart to [customer] (a customers row), who pays [paidAmount]
+  /// now; the rest becomes debt. Refuses with `cart_changed` unless the cart
+  /// is still at [cartVersion]. Returns `{total, paid, cart}`.
+  Future<Map<String, dynamic>> checkout({
+    required Map<String, dynamic> customer,
+    required double paidAmount,
+    required int cartVersion,
+  });
 
   /// The cart: `{version, total, lines}` (see CheckoutCart.snapshot).
   Map<String, dynamic> cart();
@@ -43,6 +54,8 @@ class PosApiHandler {
   PosCheckout? checkout;
 
   final DStockTable _stock;
+  final DCustomersTable _customers = DCustomersTable();
+  final CustomerAccountService _accounts = CustomerAccountService();
 
   static const int _rememberedRequests = 200;
   final LinkedHashMap<String, Future<Map<String, dynamic>>> _recent =
@@ -89,17 +102,23 @@ class PosApiHandler {
       final payload = request['payload'] is Map
           ? Map<String, dynamic>.from(request['payload'] as Map)
           : <String, dynamic>{};
-      final data = await _dispatch(request['type']?.toString() ?? '', payload);
+      final data = await _dispatch(request['type']?.toString() ?? '', payload, id);
       return {'id': id, 'ok': true, 'data': data};
     } on PosApiException catch (e) {
       return _error(id, e.code, e.message);
+    } on CustomerAccountException catch (e) {
+      return _error(id, PosApiErrors.invalid, e.message);
     } catch (e, stack) {
       logDebug('POS API request $id failed: $e\n$stack');
       return _error(id, PosApiErrors.internal, 'حدث خطأ في نقطة البيع');
     }
   }
 
-  Future<Map<String, dynamic>> _dispatch(String type, Map<String, dynamic> payload) {
+  Future<Map<String, dynamic>> _dispatch(
+    String type,
+    Map<String, dynamic> payload,
+    String requestId,
+  ) {
     switch (type) {
       case PosApiRequests.ping:
         return Future.value(stationInfo);
@@ -111,6 +130,16 @@ class PosApiHandler {
         return Future.value({'cart': _openCheckout().cart()});
       case PosApiRequests.cartRemove:
         return _cartRemove(payload);
+      case PosApiRequests.cartCheckout:
+        return _cartCheckout(payload);
+      case PosApiRequests.customerLookup:
+        return _customerLookup(payload);
+      case PosApiRequests.customerSearch:
+        return _customerSearch(payload);
+      case PosApiRequests.customerAddDebt:
+        return _customerAccount(payload, requestId, payment: false);
+      case PosApiRequests.customerPay:
+        return _customerAccount(payload, requestId, payment: true);
       case PosApiRequests.createProduct:
         return _createProduct(payload);
       case PosApiRequests.addStock:
@@ -163,6 +192,105 @@ class PosApiHandler {
     }
     return open.remove(lineId);
   }
+
+  Future<Map<String, dynamic>> _cartCheckout(Map<String, dynamic> payload) async {
+    _openCheckout();
+    final paid = _number(payload['paid_amount'], field: 'المبلغ المدفوع');
+    if (paid < 0) {
+      throw const PosApiException(PosApiErrors.invalid, 'المبلغ المدفوع غير صالح');
+    }
+    final version = _number(payload['cart_version'], field: 'نسخة السلة').toInt();
+    final customer = await _customer(payload);
+    // The page may have closed during the lookup.
+    final result = await _openCheckout().checkout(
+      customer: customer,
+      paidAmount: paid,
+      cartVersion: version,
+    );
+    return {...result, 'customer': publicCustomer(await _customer(payload))};
+  }
+
+  Future<Map<String, dynamic>> _customerLookup(Map<String, dynamic> payload) async {
+    final found = await _customers.getCustomersByCode(_code(payload), storeId);
+    if (found.length > 1) {
+      throw const PosApiException(
+        PosApiErrors.invalid,
+        'هذا الكود مشترك بين أكثر من زبون: اختر الزبون بالاسم',
+      );
+    }
+    return {
+      'found': found.isNotEmpty,
+      if (found.isNotEmpty) 'customer': publicCustomer(found.single),
+    };
+  }
+
+  static const int _searchLimit = 20;
+
+  /// Clients whose name or phone contains the query, or whose number it is.
+  Future<Map<String, dynamic>> _customerSearch(Map<String, dynamic> payload) async {
+    final query = payload['query']?.toString().trim().toLowerCase() ?? '';
+    final number = int.tryParse(query);
+    final matches = (await _customers.getCustomers(storeId)).where((customer) =>
+        query.isEmpty ||
+        (number != null && customer['id'] == number) ||
+        customer['name'].toString().toLowerCase().contains(query) ||
+        (customer['phone']?.toString().contains(query) ?? false));
+    return {
+      'customers': [for (final c in matches.take(_searchLimit)) publicCustomer(c)],
+    };
+  }
+
+  static final RegExp _uuidPattern =
+      RegExp(r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$', caseSensitive: false);
+
+  /// Takes a payment, or adds a typed debt. The request id becomes the
+  /// record's sync id, so a retry isn't counted twice even if this page was
+  /// reloaded in between (which empties [_recent]).
+  Future<Map<String, dynamic>> _customerAccount(
+    Map<String, dynamic> payload,
+    String requestId, {
+    required bool payment,
+  }) async {
+    final amount = _number(payload['amount'], field: 'المبلغ');
+    final customer = await _customer(payload);
+    final recordId = _uuidPattern.hasMatch(requestId) ? requestId : null;
+    if (payment) {
+      await _accounts.recordDebtPayment(
+        storeId: storeId,
+        customer: customer,
+        amount: amount,
+        recordId: recordId,
+        limitToDebt: true,
+      );
+    } else {
+      await _accounts.recordDebtAddition(
+        storeId: storeId,
+        customer: customer,
+        amount: amount,
+        recordId: recordId,
+      );
+    }
+    return {'customer': publicCustomer(await _customer(payload))};
+  }
+
+  Future<Map<String, dynamic>> _customer(Map<String, dynamic> payload) async {
+    final id = payload['customer_id']?.toString() ?? '';
+    final customer = id.isEmpty ? null : await _customers.getCustomerBySyncId(id, storeId);
+    if (customer == null) {
+      throw const PosApiException(PosApiErrors.notFound, 'الزبون غير موجود');
+    }
+    return customer;
+  }
+
+  /// A client as the phone sees it. `id` is the sync id, `number` the
+  /// number this POS shows.
+  static Map<String, dynamic> publicCustomer(Map<String, dynamic> customer) => {
+        'id': customer['sync_id'],
+        'number': customer['id'],
+        'name': customer['name']?.toString() ?? '',
+        'phone': customer['phone']?.toString() ?? '',
+        'debt': (customer['debt'] as num?)?.toDouble() ?? 0,
+      };
 
   Future<Map<String, dynamic>> _createProduct(Map<String, dynamic> payload) async {
     final name = payload['name']?.toString().trim() ?? '';

@@ -22,6 +22,11 @@ abstract final class PosApiRequests {
   static const cartAdd = 'cart_add';
   static const cartGet = 'cart_get';
   static const cartRemove = 'cart_remove';
+  static const cartCheckout = 'cart_checkout';
+  static const customerLookup = 'customer_lookup';
+  static const customerSearch = 'customer_search';
+  static const customerAddDebt = 'customer_add_debt';
+  static const customerPay = 'customer_pay';
   static const createProduct = 'create_product';
   static const addStock = 'add_stock';
 }
@@ -34,6 +39,9 @@ abstract final class PosApiErrors {
   static const insufficientStock = 'insufficient_stock';
   static const checkoutClosed = 'checkout_closed';
   static const checkoutBusy = 'checkout_busy';
+
+  /// `cart_checkout` for a cart that changed since the phone showed it.
+  static const cartChanged = 'cart_changed';
 
   /// A request refused over Bluetooth: only the sale requests work offline.
   static const needsInternet = 'needs_internet';

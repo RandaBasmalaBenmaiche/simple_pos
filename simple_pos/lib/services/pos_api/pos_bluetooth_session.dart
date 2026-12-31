@@ -13,7 +13,7 @@ typedef BleChunkWriter = Future<void> Function(Uint8List chunk);
 /// in through [onBytes] and go out through the injected writer, so it is
 /// tested without Bluetooth (PosBluetoothHub does the GATT part).
 ///
-/// Over Bluetooth only the sale requests are served ([allowedRequests]);
+/// Over Bluetooth only the sale and client requests are served ([allowedRequests]);
 /// stock changes need the internet. Everything written to the phone goes
 /// through one queue, one message after the other; of several carts waiting
 /// to be sent only the newest is sent.
@@ -31,6 +31,11 @@ class PosBluetoothSession {
     PosApiRequests.cartAdd,
     PosApiRequests.cartGet,
     PosApiRequests.cartRemove,
+    PosApiRequests.cartCheckout,
+    PosApiRequests.customerLookup,
+    PosApiRequests.customerSearch,
+    PosApiRequests.customerAddDebt,
+    PosApiRequests.customerPay,
   };
 
   /// The phone's name, from its hello (null until then).

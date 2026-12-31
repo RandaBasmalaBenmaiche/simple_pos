@@ -31,6 +31,14 @@ class FakeCheckout implements PosCheckout {
   }
 
   @override
+  Future<Map<String, dynamic>> checkout({
+    required Map<String, dynamic> customer,
+    required double paidAmount,
+    required int cartVersion,
+  }) async =>
+      {'cart': snapshot};
+
+  @override
   Map<String, dynamic> cart() => snapshot;
 }
 
@@ -79,6 +87,20 @@ void main() {
     handler.checkout = checkout;
     phone = FakePhone();
     session = PosBluetoothSession(handler: handler, write: phone.write);
+  });
+
+  test('client requests are served over Bluetooth, stock changes are not', () {
+    expect(
+      PosBluetoothSession.allowedRequests,
+      containsAll([
+        PosApiRequests.cartCheckout,
+        PosApiRequests.customerLookup,
+        PosApiRequests.customerSearch,
+        PosApiRequests.customerAddDebt,
+        PosApiRequests.customerPay,
+      ]),
+    );
+    expect(PosBluetoothSession.allowedRequests, isNot(contains(PosApiRequests.addStock)));
   });
 
   /// Feeds [chunks] to the session and waits until its answers are written.

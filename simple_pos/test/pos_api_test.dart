@@ -6,6 +6,9 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart' hide Finder;
 
 import 'package:simple_pos/services/local_database/dbFactory.dart';
+import 'package:simple_pos/services/customers/customer_code.dart';
+import 'package:simple_pos/services/local_database/model/tablecustomers.dart';
+import 'package:simple_pos/services/local_database/model/tabledebt.dart';
 import 'package:simple_pos/services/local_database/model/tablestock.dart';
 import 'package:simple_pos/services/pos_api/pos_api_handler.dart';
 import 'package:simple_pos/services/pos_api/pos_api_protocol.dart';
@@ -23,6 +26,18 @@ class FakeCheckout implements PosCheckout {
 
   @override
   Future<Map<String, dynamic>> remove(String lineId) => onRemove!(lineId);
+
+  final sales = <({Object? customer, double paid, int version})>[];
+
+  @override
+  Future<Map<String, dynamic>> checkout({
+    required Map<String, dynamic> customer,
+    required double paidAmount,
+    required int cartVersion,
+  }) async {
+    sales.add((customer: customer['name'], paid: paidAmount, version: cartVersion));
+    return {'total': 240.0, 'paid': paidAmount, 'cart': snapshot};
+  }
 
   @override
   Map<String, dynamic> cart() => snapshot;
@@ -43,7 +58,7 @@ void main() {
   });
 
   setUp(() async {
-    for (final box in ['stock', 'notifications', 'sync_outbox']) {
+    for (final box in ['stock', 'notifications', 'sync_outbox', 'customers', 'debt_payments']) {
       await (await db.openBox(box)).clear();
     }
     handler = PosApiHandler(stationId: 'station-a', label: 'Caisse', storeId: 1);
@@ -73,6 +88,147 @@ void main() {
         quantity: quantity,
         minStock: 2,
       ))!;
+
+  group('clients', () {
+    final table = DCustomersTable();
+
+    Future<Map<String, dynamic>> addClient(String name, {double debt = 0, int storeId = 1}) async =>
+        (await table.getCustomerById((await table.insertCustomer(
+          storeId: storeId,
+          name: name,
+          phone: '0550$name',
+          debt: debt,
+        ))!))!;
+    String codeOf(Map<String, dynamic> client) => customerCode(client['sync_id'] as String)!;
+
+    test('customer_lookup finds a card of this store, checkout closed', () async {
+      final ali = await addClient('Ali', debt: 150);
+      final other = await addClient('Other', storeId: 2);
+
+      final found = await send(PosApiRequests.customerLookup, {'code': codeOf(ali)});
+      expect(found['data'], {
+        'found': true,
+        'customer': {
+          'id': ali['sync_id'],
+          'number': ali['id'],
+          'name': 'Ali',
+          'phone': '0550Ali',
+          'debt': 150.0,
+        },
+      });
+      expect((await send(PosApiRequests.customerLookup, {'code': codeOf(other)}))['data'],
+          {'found': false});
+      expect((await send(PosApiRequests.customerLookup, {'code': '123'}))['data'],
+          {'found': false});
+    });
+
+    test('customer_lookup refuses to guess between two clients', () async {
+      final db = await DBfactory.getDatabase();
+      // Same first 12 hex digits: same code.
+      for (final (id, end) in [(1, '1'), (2, '2')]) {
+        await DBfactory.customersStore.record(id).put(db, {
+          'id': id, 'store_id': 1, 'name': 'C$id', 'debt': 0,
+          'sync_id': 'aaaaaaaa-aaaa-4aaa-8aaa-00000000000$end',
+        });
+      }
+      final code = customerCode('aaaaaaaa-aaaa-4aaa-8aaa-000000000001')!;
+      final response = await send(PosApiRequests.customerLookup, {'code': code});
+      expect(response['error_code'], PosApiErrors.invalid);
+    });
+
+    test('customer_search matches name, phone and number', () async {
+      final ali = await addClient('Ali');
+      await addClient('Sara');
+      Future<List<Object?>> names(String query) async => [
+            for (final c in (await send(PosApiRequests.customerSearch, {'query': query}))['data']
+                ['customers'] as List)
+              c['name'],
+          ];
+      expect(await names('al'), ['Ali']);
+      expect(await names('0550s'), isEmpty);
+      expect(await names('0550S'.toLowerCase()), isEmpty);
+      expect(await names('${ali['id']}'), contains('Ali'));
+      expect(await names(''), ['Sara', 'Ali']);
+      expect(await names('zzz'), isEmpty);
+    });
+
+    test('a typed debt then a payment change the debt and leave records', () async {
+      final ali = await addClient('Ali', debt: 100);
+      final id = ali['sync_id'];
+      final debt = await send(PosApiRequests.customerAddDebt, {'customer_id': id, 'amount': 50.5});
+      expect(debt['data']['customer']['debt'], 150.5);
+      final paid = await send(PosApiRequests.customerPay, {'customer_id': id, 'amount': 150.5});
+      expect(paid['data']['customer']['debt'], 0);
+
+      final records = await DDebtPaymentsTable().getPaymentsByCustomer(ali['id'] as int);
+      expect(records.map((r) => r['amount_paid']), [150.5, -50.5]);
+    });
+
+    test('bad amounts, overpayments and unknown clients change nothing', () async {
+      final ali = await addClient('Ali', debt: 100);
+      final id = ali['sync_id'];
+      for (final (type, amount) in [
+        (PosApiRequests.customerPay, 100.5),
+        (PosApiRequests.customerPay, 0),
+        (PosApiRequests.customerPay, -5),
+        (PosApiRequests.customerAddDebt, -5),
+        (PosApiRequests.customerAddDebt, 'abc'),
+        (PosApiRequests.customerAddDebt, null),
+      ]) {
+        final response = await send(type, {'customer_id': id, 'amount': amount});
+        expect(response['error_code'], PosApiErrors.invalid, reason: '$type $amount');
+      }
+      final other = await addClient('Other', storeId: 2);
+      for (final unknown in ['nope', '', other['sync_id']]) {
+        final response =
+            await send(PosApiRequests.customerAddDebt, {'customer_id': unknown, 'amount': 5});
+        expect(response['error_code'], PosApiErrors.notFound);
+      }
+      final wrongStore = await send(
+          PosApiRequests.customerAddDebt, {'customer_id': id, 'amount': 5}, null, 2);
+      expect(wrongStore['error_code'], PosApiErrors.wrongStore);
+
+      expect((await table.getCustomerById(ali['id'] as int))!['debt'], 100);
+      expect(await DDebtPaymentsTable().getPaymentsByStore(1), isEmpty);
+    });
+
+    test('a retried request counts once, even after the POS reloaded', () async {
+      final ali = await addClient('Ali');
+      const requestId = '3f2a0000-1111-4222-8333-444455556666';
+      final payload = {'customer_id': ali['sync_id'], 'amount': 70};
+      await send(PosApiRequests.customerAddDebt, payload, requestId);
+      await send(PosApiRequests.customerAddDebt, payload, requestId);
+      // A reloaded page has a new handler, which remembers no request.
+      handler = PosApiHandler(stationId: 'station-a', label: 'Caisse', storeId: 1);
+      final again = await send(PosApiRequests.customerAddDebt, payload, requestId);
+      expect(again['data']['customer']['debt'], 70);
+      expect(await DDebtPaymentsTable().getPaymentsByStore(1), hasLength(1));
+    });
+
+    test('cart_checkout is forwarded to the open checkout', () async {
+      final ali = await addClient('Ali');
+      final payload = {'customer_id': ali['sync_id'], 'paid_amount': 0, 'cart_version': 7};
+      final closed = await send(PosApiRequests.cartCheckout, payload);
+      expect(closed['error_code'], PosApiErrors.checkoutClosed);
+
+      final checkout = FakeCheckout();
+      handler.checkout = checkout;
+      final sold = await send(PosApiRequests.cartCheckout, payload);
+      expect(sold['ok'], isTrue, reason: '$sold');
+      expect(sold['data']['customer']['name'], 'Ali');
+      expect(checkout.sales, [(customer: 'Ali', paid: 0.0, version: 7)]);
+
+      for (final bad in [
+        {...payload, 'paid_amount': -1},
+        {...payload, 'paid_amount': null},
+        {...payload, 'cart_version': null},
+      ]) {
+        final response = await send(PosApiRequests.cartCheckout, bad);
+        expect(response['error_code'], PosApiErrors.invalid);
+      }
+      expect(checkout.sales, hasLength(1));
+    });
+  });
 
   test('ping returns the station info', () async {
     final response = await send(PosApiRequests.ping);

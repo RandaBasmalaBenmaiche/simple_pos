@@ -1,3 +1,4 @@
+import '../../customers/customer_code.dart';
 import '../dbFactory.dart';
 import '../../sync/sync_service.dart';
 import 'package:simple_pos/services/utils/log.dart';
@@ -70,18 +71,23 @@ class DCustomersTable {
     }
   }
 
-  Future<int> getNextCustomerId() async {
-    try {
-      final db = await DBfactory.getDatabase();
-      var maxId = 0;
-      await DBfactory.customersStore.forEachRaw(db, (key, _) {
-        if (key > maxId) maxId = key;
-      });
-      return maxId + 1;
-    } catch (e, stacktrace) {
-      logDebug('$e --> $stacktrace');
-      return 1;
+  /// The clients of [storeId] whose card has [code]: normally one, or none.
+  /// Codes are computed, so two clients could in theory share one; the
+  /// caller must then ask for the name instead of guessing.
+  Future<List<Map<String, dynamic>>> getCustomersByCode(String code, int storeId) async {
+    if (!isCustomerCode(code)) return [];
+    final customers = await getCustomers(storeId);
+    return [
+      for (final customer in customers)
+        if (customerCode(customer['sync_id'] as String?) == code) customer,
+    ];
+  }
+
+  Future<Map<String, dynamic>?> getCustomerBySyncId(String syncId, int storeId) async {
+    for (final customer in await getCustomers(storeId)) {
+      if (customer['sync_id'] == syncId) return customer;
     }
+    return null;
   }
 
   static String formatCustomerId(int id) {

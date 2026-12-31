@@ -1,6 +1,11 @@
 import '../../utils/log.dart';
 import '../dbFactory.dart';
 
+/// A `debt_payments` row with a negative amount is a debt typed by hand (no
+/// products), not a payment.
+bool isTypedDebt(Map<String, dynamic> payment) =>
+    (double.tryParse(payment['amount_paid']?.toString() ?? '') ?? 0) < 0;
+
 class DDebtPaymentsTable {
   DDebtPaymentsTable();
 

@@ -6,6 +6,7 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 import '../feedback.dart';
 import '../pos_link.dart';
 import '../protocol.dart';
+import '../widgets/customer_sheet.dart';
 import '../widgets/format.dart';
 import '../widgets/product_form.dart';
 import '../widgets/product_sheet.dart';
@@ -47,6 +48,12 @@ class _HistoryEntry {
 /// - المخزن: every scan shows the product, with "add quantity"; an unknown
 ///   code opens the "new product" form. Only when [PosLink.supportsStock]:
 ///   over Bluetooth there is no المخزن, and an unknown code is just an error.
+///
+/// In both modes, a client's card (or the "زبون" button) opens the client:
+/// sell the cart to them (paid, part paid, or as debt), take a payment, or
+/// add a debt.
+///
+/// The quantity goes back to 1 after every scan.
 ///
 /// Scans are processed one at a time, in order. The same code seen again
 /// within [_repeatWindow] is ignored, so a code held in front of the camera
@@ -150,6 +157,7 @@ class _ScannerPageState extends State<ScannerPage> {
     setState(() {
       _history.insert(0, entry);
       if (_history.length > _historyLimit) _history.removeLast();
+      _quantity = 1; // it was for this scan only
     });
     _queue = _queue.then((_) => _process(entry, quantity)).catchError((Object error) {
       entry.fail('خطأ غير متوقع', '$error');
@@ -164,6 +172,11 @@ class _ScannerPageState extends State<ScannerPage> {
   // ---- processing ----------------------------------------------------------
 
   Future<void> _process(_HistoryEntry entry, int quantity) async {
+    if (!mounted) return;
+    if (isCustomerCode(entry.code) && await _processCustomer(entry)) {
+      _refresh();
+      return;
+    }
     if (!mounted) return;
     switch (entry.mode) {
       case ScanMode.sale:
@@ -212,6 +225,42 @@ class _ScannerPageState extends State<ScannerPage> {
         _toast(result.message.isEmpty ? _errorTitle(result) : result.message, error: true);
       }
     }
+  }
+
+  // ---- clients -------------------------------------------------------------
+
+  /// Opens the client whose card was scanned. False when the code isn't a
+  /// client's (or the POS is too old to know): it is then a product.
+  Future<bool> _processCustomer(_HistoryEntry entry) async {
+    final result = await _link.send(PosApiRequests.customerLookup, {'code': entry.code});
+    if (!mounted) return true;
+    if (!result.ok) {
+      if (result.errorCode == PosApiErrors.unknownType) return false;
+      ScanFeedback.error();
+      entry.fail(_errorTitle(result), result.message);
+      _toast(result.message.isEmpty ? _errorTitle(result) : result.message, error: true);
+      return true;
+    }
+    final customer = result.customer;
+    if (customer == null) return false;
+    ScanFeedback.success();
+    entry.succeed('زبون: ${customer.name}', 'الدين ${formatPrice(customer.debt)}');
+    _refresh();
+    await _openCustomer(customer);
+    return true;
+  }
+
+  Future<void> _openCustomer(ApiCustomer customer) async {
+    // The choices depend on the cart: make sure it is known.
+    if (_checkoutOpen && _link.cart.value == null) await _requestCart();
+    if (!mounted) return;
+    await _modal(() => showCustomerSheet(context, _link, customer));
+  }
+
+  Future<void> _findCustomer() async {
+    if (_modalOpen) return;
+    final customer = await _modal(() => showCustomerSearch(context, _link));
+    if (customer != null && mounted) await _openCustomer(customer);
   }
 
   // ---- cart ----------------------------------------------------------------
@@ -389,6 +438,7 @@ class _ScannerPageState extends State<ScannerPage> {
         PosApiErrors.notFound => 'منتج غير موجود',
         PosApiErrors.checkoutClosed => 'صفحة البيع مغلقة',
         PosApiErrors.checkoutBusy => 'جارٍ إتمام البيع',
+        PosApiErrors.cartChanged => 'تغيرت السلة',
         PosApiErrors.insufficientStock => 'الكمية غير كافية',
         PosApiErrors.alreadyExists => 'المنتج موجود مسبقاً',
         PosApiErrors.invalid => 'بيانات غير صالحة',
@@ -538,6 +588,11 @@ class _ScannerPageState extends State<ScannerPage> {
               ),
             ],
           ),
+        FilledButton.tonalIcon(
+          onPressed: _link.station.value == null ? null : _findCustomer,
+          icon: const Icon(Icons.person_search),
+          label: const Text('زبون'),
+        ),
       ],
     );
   }
